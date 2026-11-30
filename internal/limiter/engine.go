@@ -1,0 +1,421 @@
+package limiter
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"net"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"iplimit-guard/internal/models"
+)
+
+// BuiltInSafeCIDRs contains loopback, RFC1918/CGNAT private networks, and Cloudflare edge CIDRs
+// so internal traffic, tunnels, and CDN edge proxies can NEVER be banned under any circumstance.
+var BuiltInSafeCIDRs = []string{
+	// Loopback & Private IPv4
+	"127.0.0.0/8",
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"169.254.0.0/16",
+	// Loopback & Private IPv6
+	"::1/128",
+	"fc00::/7",
+	"fe80::/10",
+	// Cloudflare Official IPv4 Edge Ranges (protects CDN-tunneled WS/TLS inbounds)
+	"173.245.48.0/20",
+	"103.21.244.0/22",
+	"103.22.200.0/22",
+	"103.31.4.0/22",
+	"141.101.64.0/18",
+	"108.162.192.0/18",
+	"190.93.240.0/20",
+	"188.114.96.0/20",
+	"197.234.240.0/22",
+	"198.41.128.0/17",
+	"162.158.0.0/15",
+	"104.16.0.0/13",
+	"104.24.0.0/14",
+	"172.64.0.0/13",
+	"131.0.72.0/22",
+	// Cloudflare Official IPv6 Edge Ranges
+	"2400:cb00::/32",
+	"2606:4700::/32",
+	"2803:f800::/32",
+	"2405:b500::/32",
+	"2405:8100::/32",
+	"2a06:98c0::/29",
+	"2c0f:f248::/32",
+}
+
+type ipSession struct {
+	IP        string
+	FirstSeen int64
+	LastSeen  int64
+}
+
+type banEntry struct {
+	BannedAt  int64
+	ExpiresAt int64
+	Email     string
+}
+
+// Allowlist evaluates whether an IP is protected/whitelisted.
+type Allowlist struct {
+	exact map[string]struct{}
+	nets  []*net.IPNet
+}
+
+func NewAllowlist(entries ...string) *Allowlist {
+	al := &Allowlist{
+		exact: make(map[string]struct{}),
+	}
+	al.Add(BuiltInSafeCIDRs...)
+	al.Add(entries...)
+	al.Add(discoverLocalInterfaceIPs()...)
+	return al
+}
+
+func (a *Allowlist) Add(entries ...string) {
+	for _, raw := range entries {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if strings.Contains(s, "/") {
+			if _, ipNet, err := net.ParseCIDR(s); err == nil {
+				a.nets = append(a.nets, ipNet)
+				continue
+			}
+		}
+		if host, _, err := net.SplitHostPort(s); err == nil {
+			s = host
+		}
+		s = strings.Trim(s, "[]")
+		if ip := net.ParseIP(s); ip != nil {
+			a.exact[ip.String()] = struct{}{}
+		}
+	}
+}
+
+func (a *Allowlist) Contains(ipStr string) bool {
+	ip := net.ParseIP(strings.Trim(strings.TrimSpace(ipStr), "[]"))
+	if ip == nil {
+		return true // Never attempt to ban malformed strings
+	}
+	canon := ip.String()
+	if _, ok := a.exact[canon]; ok {
+		return true
+	}
+	for _, n := range a.nets {
+		if n.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func discoverLocalInterfaceIPs() []string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, addr := range addrs {
+		switch v := addr.(type) {
+		case *net.IPNet:
+			if v.IP != nil {
+				out = append(out, v.IP.String())
+			}
+		case *net.IPAddr:
+			if v.IP != nil {
+				out = append(out, v.IP.String())
+			}
+		}
+	}
+	return out
+}
+
+// Engine tracks live per-client IP slots, selects excess IPs according to policy
+// ("ban_newest" keeps the first N connected users and bans newcomers; "ban_oldest" keeps newest),
+// enforces timed bans (e.g. 10 minutes), and automatically resets after expiry so returning abusers
+// are re-tested and re-banned cleanly.
+type Engine struct {
+	mu              sync.Mutex
+	panelID         string
+	panelName       string
+	targetGroup     string
+	activeWindowSec int64
+	slotHoldSec     int64
+
+	// email -> ip -> session
+	sessions map[string]map[string]*ipSession
+	// ip -> active ban window
+	activeBans map[string]banEntry
+}
+
+func NewEngine(panelID, panelName, targetGroup string, activeWindowSec, slotHoldSec int) *Engine {
+	if activeWindowSec < 15 {
+		activeWindowSec = 50
+	}
+	if slotHoldSec < activeWindowSec {
+		slotHoldSec = activeWindowSec + 25
+	}
+	return &Engine{
+		panelID:         panelID,
+		panelName:       panelName,
+		targetGroup:     targetGroup,
+		activeWindowSec: int64(activeWindowSec),
+		slotHoldSec:     int64(slotHoldSec),
+		sessions:        make(map[string]map[string]*ipSession),
+		activeBans:      make(map[string]banEntry),
+	}
+}
+
+// EvaluateParams passes current snapshot configuration into a single Engine scan tick.
+type EvaluateParams struct {
+	NowUnix           int64
+	Observed          map[string]map[string]int64 // email -> ip -> lastSeenUnix
+	Clients           map[string]models.ClientInfo
+	DefaultLimitIP    int
+	BanMinutes        int
+	SelectionStrategy string // "ban_newest" (default) or "ban_oldest"
+	Allowlist         *Allowlist
+}
+
+// Evaluate processes one scan tick and returns any newly triggered ViolationEvents.
+func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	now := p.NowUnix
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	banMinutes := p.BanMinutes
+	if banMinutes < 1 {
+		banMinutes = 10
+	}
+	banSeconds := int64(banMinutes * 60)
+
+	// 1. Automatically expire finished bans ("ریست بعد از اتمام زمان مسدودی")
+	for ip, b := range e.activeBans {
+		if now >= b.ExpiresAt {
+			delete(e.activeBans, ip)
+		}
+	}
+
+	// 2. Prune idle sessions across all clients so disconnected users free their slot
+	for email, ipMap := range e.sessions {
+		for ip, sess := range ipMap {
+			if now-sess.LastSeen > e.slotHoldSec {
+				delete(ipMap, ip)
+			}
+		}
+		if len(ipMap) == 0 {
+			delete(e.sessions, email)
+		}
+	}
+
+	var violations []models.ViolationEvent
+
+	// Deterministic order across emails
+	emails := make([]string, 0, len(p.Observed))
+	for em := range p.Observed {
+		emails = append(emails, em)
+	}
+	sort.Strings(emails)
+
+	for _, email := range emails {
+		obsIPs := p.Observed[email]
+		if len(obsIPs) == 0 {
+			continue
+		}
+
+		client, exists := p.Clients[email]
+		if !exists || !client.Enable {
+			continue
+		}
+
+		limit := client.LimitIP
+		if limit <= 0 {
+			limit = p.DefaultLimitIP
+		}
+
+		userSessions := e.sessions[email]
+		if userSessions == nil {
+			userSessions = make(map[string]*ipSession)
+			e.sessions[email] = userSessions
+		}
+
+		// Update observed IPs into session map (ignoring whitelisted IPs and already-banned IPs)
+		for rawIP, lastSeen := range obsIPs {
+			ip := normalizeIP(rawIP)
+			if ip == "" {
+				continue
+			}
+			if p.Allowlist != nil && p.Allowlist.Contains(ip) {
+				continue
+			}
+			// Ignore stale Xray OnlineMap leftovers older than activeWindowSec
+			if lastSeen > 0 && now-lastSeen > e.activeWindowSec {
+				continue
+			}
+			if lastSeen <= 0 {
+				lastSeen = now
+			}
+
+			// If this IP is currently serving an active ban, skip re-counting stale packets
+			// during its ban window so we don't spam duplicate Telegram notifications.
+			if b, banned := e.activeBans[ip]; banned && now < b.ExpiresAt {
+				continue
+			}
+
+			if sess, ok := userSessions[ip]; ok {
+				if lastSeen > sess.LastSeen {
+					sess.LastSeen = lastSeen
+				}
+			} else {
+				userSessions[ip] = &ipSession{
+					IP:        ip,
+					FirstSeen: now,
+					LastSeen:  lastSeen,
+				}
+			}
+		}
+
+		// If client has no IP limit configured, we only tracked sessions — no enforcement needed
+		if limit <= 0 {
+			continue
+		}
+
+		// Collect concurrently active IPs for this client:
+		// Protected slot holders stay in contention for slotHoldSec (so brief silence between HTTP requests
+		// doesn't let a 2nd user steal the 1st user's slot), while newly seen IPs are within activeWindowSec.
+		candidates := make([]*ipSession, 0, len(userSessions))
+		for _, sess := range userSessions {
+			if now-sess.LastSeen <= e.slotHoldSec {
+				candidates = append(candidates, sess)
+			}
+		}
+
+		if len(candidates) <= limit {
+			continue
+		}
+
+		// Sort ascending by FirstSeen (oldest connection first, newest connection last)
+		sort.Slice(candidates, func(i, j int) bool {
+			if candidates[i].FirstSeen != candidates[j].FirstSeen {
+				return candidates[i].FirstSeen < candidates[j].FirstSeen
+			}
+			if candidates[i].LastSeen != candidates[j].LastSeen {
+				return candidates[i].LastSeen < candidates[j].LastSeen
+			}
+			return candidates[i].IP < candidates[j].IP
+		})
+
+		var kept []*ipSession
+		var toBan []*ipSession
+
+		if p.SelectionStrategy == "ban_oldest" {
+			// Keep newest `limit` IPs, ban older ones
+			cutoff := len(candidates) - limit
+			toBan = candidates[:cutoff]
+			kept = candidates[cutoff:]
+		} else {
+			// Default ("ban_newest"): Keep first `limit` IPs (original user), ban newer excess IPs!
+			kept = candidates[:limit]
+			toBan = candidates[limit:]
+		}
+
+		allowedStrs := make([]string, 0, len(kept))
+		for _, s := range kept {
+			allowedStrs = append(allowedStrs, s.IP)
+		}
+
+		bannedStrs := make([]string, 0, len(toBan))
+		for _, s := range toBan {
+			bannedStrs = append(bannedStrs, s.IP)
+			e.activeBans[s.IP] = banEntry{
+				BannedAt:  now,
+				ExpiresAt: now + banSeconds,
+				Email:     email,
+			}
+			// Remove banned IP from active userSessions; once its 10m ban expires,
+			// if it reconnects with fresh traffic it will be added fresh and re-tested!
+			delete(userSessions, s.IP)
+		}
+
+		if len(bannedStrs) > 0 {
+			violations = append(violations, models.ViolationEvent{
+				EventID:      newEventID(),
+				PanelID:      e.panelID,
+				PanelName:    e.panelName,
+				TargetGroup:  e.targetGroup,
+				Email:        client.Email,
+				UID:          client.UID,
+				SubID:        client.SubID,
+				InboundTag:   client.InboundTag,
+				LimitIP:      limit,
+				TotalLiveIPs: len(kept) + len(toBan),
+				AllowedIPs:   allowedStrs,
+				BannedIPs:    bannedStrs,
+				BanMinutes:   banMinutes,
+				BanSeconds:   int(banSeconds),
+				Timestamp:    now,
+			})
+		}
+	}
+
+	return violations
+}
+
+// ClearBans removes specific IPs from the engine's active ban suppression map
+// (called when an admin clicks "آنبن فوری" in Telegram).
+func (e *Engine) ClearBans(ips []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, raw := range ips {
+		ip := normalizeIP(raw)
+		delete(e.activeBans, ip)
+	}
+}
+
+// ClearAllBans clears all active ban suppression entries.
+func (e *Engine) ClearAllBans() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.activeBans = make(map[string]banEntry)
+}
+
+func (e *Engine) ActiveBanCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := time.Now().Unix()
+	count := 0
+	for ip, b := range e.activeBans {
+		if now >= b.ExpiresAt {
+			delete(e.activeBans, ip)
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+func normalizeIP(raw string) string {
+	s := strings.Trim(strings.TrimSpace(raw), "[]")
+	if ip := net.ParseIP(s); ip != nil {
+		return ip.String()
+	}
+	return ""
+}
+
+func newEventID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}

@@ -1,0 +1,487 @@
+package hub
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"log"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"iplimit-guard/internal/config"
+	"iplimit-guard/internal/models"
+)
+
+const maxCommandHistory = 512
+
+// Server is the Central Multi-Panel Hub.
+// It receives violation reports & heartbeats from all old/new Sanaei panels,
+// tracks active bans across the whole infrastructure, dispatches instant <50ms
+// ban/unban commands to Iran Enforcers via HTTP Long-Polling, and drives the Telegram Bot.
+type Server struct {
+	listenAddr  string
+	secretToken string
+	state       *config.RuntimeState
+
+	mu           sync.Mutex
+	agents       map[string]models.AgentHeartbeat // agent_id -> heartbeat
+	activeBans   map[string]models.ActiveBan      // ip -> ActiveBan
+	eventIPs     map[string]eventBanRef           // event_id -> group + ips (for 1-click Telegram unban)
+	protectedIPs map[string]struct{}              // Union of all discovered server/tunnel IPs across agents
+
+	seq      uint64
+	commands []models.EnforcerCommand
+	waiters  map[chan struct{}]struct{}
+
+	onViolation func(models.ViolationEvent)
+	localExec   func(models.EnforcerCommand) // Optional local hook if Hub server also runs local panel/enforcer
+	httpSrv     *http.Server
+}
+
+type eventBanRef struct {
+	TargetGroup string
+	PanelName   string
+	Email       string
+	IPs         []string
+	CreatedAt   time.Time
+}
+
+type PollResponse struct {
+	LatestSeq uint64                   `json:"latest_seq"`
+	Commands  []models.EnforcerCommand `json:"commands"`
+	Settings  models.DynamicSettings   `json:"settings"`
+}
+
+func NewServer(listenAddr, secretToken string, state *config.RuntimeState) *Server {
+	return &Server{
+		listenAddr:   listenAddr,
+		secretToken:  secretToken,
+		state:        state,
+		agents:       make(map[string]models.AgentHeartbeat),
+		activeBans:   make(map[string]models.ActiveBan),
+		eventIPs:     make(map[string]eventBanRef),
+		protectedIPs: make(map[string]struct{}),
+		waiters:      make(map[chan struct{}]struct{}),
+	}
+}
+
+func (s *Server) SetViolationHandler(fn func(models.ViolationEvent)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onViolation = fn
+}
+
+func (s *Server) SetLocalCommandHook(fn func(models.EnforcerCommand)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.localExec = fn
+}
+
+func (s *Server) Start(ctx context.Context) error {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/health", s.handleHealth)
+	mux.HandleFunc("/api/v1/heartbeat", s.authMiddleware(s.handleHeartbeat))
+	mux.HandleFunc("/api/v1/violation", s.authMiddleware(s.handleViolation))
+	mux.HandleFunc("/api/v1/poll", s.authMiddleware(s.handlePoll))
+
+	s.httpSrv = &http.Server{
+		Addr:              s.listenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	// Periodic house-keeping for expired bans & old event references
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = s.httpSrv.Shutdown(context.Background())
+				return
+			case <-ticker.C:
+				s.pruneExpired()
+			}
+		}
+	}()
+
+	log.Printf("[Hub] Central Multi-Panel API listening on %s", s.listenAddr)
+	err := s.httpSrv.ListenAndServe()
+	if err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
+func (s *Server) authMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.secretToken != "" {
+			got := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer"))
+			if got == "" {
+				got = strings.TrimSpace(r.Header.Get("X-API-Key"))
+			}
+			if subtle.ConstantTimeCompare([]byte(got), []byte(s.secretToken)) != 1 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"ok":true}`))
+}
+
+func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var hb models.AgentHeartbeat
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&hb); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	s.RegisterHeartbeat(hb)
+
+	resp := struct {
+		OK           bool                   `json:"ok"`
+		Settings     models.DynamicSettings `json:"settings"`
+		ProtectedIPs []string               `json:"protected_ips"`
+	}{
+		OK:           true,
+		Settings:     s.state.Get(),
+		ProtectedIPs: s.GetProtectedIPs(),
+	}
+	writeJSON(w, resp)
+}
+
+func (s *Server) handleViolation(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var ev models.ViolationEvent
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&ev); err != nil {
+		http.Error(w, "invalid json", http.StatusBadRequest)
+		return
+	}
+	alreadyEnforcedLocally := r.URL.Query().Get("local_enforced") == "1"
+	s.ProcessViolation(ev, alreadyEnforcedLocally)
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
+	group := strings.TrimSpace(r.URL.Query().Get("group"))
+	sinceStr := strings.TrimSpace(r.URL.Query().Get("since"))
+	since, _ := strconv.ParseUint(sinceStr, 10, 64)
+
+	cmds, latest := s.collectCommandsSince(group, since)
+	if len(cmds) == 0 {
+		waitCh := s.addWaiter()
+		timer := time.NewTimer(25 * time.Second)
+		select {
+		case <-r.Context().Done():
+			timer.Stop()
+			s.removeWaiter(waitCh)
+			return
+		case <-timer.C:
+			s.removeWaiter(waitCh)
+		case <-waitCh:
+			timer.Stop()
+		}
+		cmds, latest = s.collectCommandsSince(group, since)
+	}
+
+	writeJSON(w, PollResponse{
+		LatestSeq: latest,
+		Commands:  cmds,
+		Settings:  s.state.Get(),
+	})
+}
+
+// RegisterHeartbeat records status of a local or remote agent and merges discovered tunnel/outbound IPs.
+func (s *Server) RegisterHeartbeat(hb models.AgentHeartbeat) {
+	if hb.AgentID == "" {
+		return
+	}
+	hb.LastSeenUnix = time.Now().Unix()
+
+	s.mu.Lock()
+	s.agents[hb.AgentID] = hb
+	newProtected := false
+	for _, ip := range hb.ProtectedIPs {
+		ip = strings.TrimSpace(ip)
+		if ip == "" {
+			continue
+		}
+		if _, exists := s.protectedIPs[ip]; !exists {
+			s.protectedIPs[ip] = struct{}{}
+			newProtected = true
+		}
+	}
+	var allProt []string
+	if newProtected {
+		allProt = make([]string, 0, len(s.protectedIPs))
+		for ip := range s.protectedIPs {
+			allProt = append(allProt, ip)
+		}
+	}
+	s.mu.Unlock()
+
+	if newProtected && len(allProt) > 0 {
+		s.PublishCommand(models.EnforcerCommand{
+			Action:      "sync_whitelist",
+			IPs:         allProt,
+			TargetGroup: "*",
+		})
+	}
+}
+
+// ProcessViolation records active bans, dispatches kernel ban commands to matching Iran Enforcers,
+// and triggers the Telegram Bot alert.
+func (s *Server) ProcessViolation(ev models.ViolationEvent, alreadyEnforcedLocally bool) {
+	if len(ev.BannedIPs) == 0 {
+		return
+	}
+	now := time.Now()
+	durSec := ev.BanSeconds
+	if durSec <= 0 {
+		durSec = ev.BanMinutes * 60
+	}
+	if durSec <= 0 {
+		durSec = 600
+	}
+	expires := now.Add(time.Duration(durSec) * time.Second)
+
+	s.mu.Lock()
+	for _, ip := range ev.BannedIPs {
+		s.activeBans[ip] = models.ActiveBan{
+			IP:          ip,
+			Email:       ev.Email,
+			UID:         ev.UID,
+			PanelID:     ev.PanelID,
+			PanelName:   ev.PanelName,
+			TargetGroup: ev.TargetGroup,
+			BannedAt:    now,
+			ExpiresAt:   expires,
+			EventID:     ev.EventID,
+		}
+	}
+	if ev.EventID != "" {
+		s.eventIPs[ev.EventID] = eventBanRef{
+			TargetGroup: ev.TargetGroup,
+			PanelName:   ev.PanelName,
+			Email:       ev.Email,
+			IPs:         append([]string{}, ev.BannedIPs...),
+			CreatedAt:   now,
+		}
+	}
+	cb := s.onViolation
+	s.mu.Unlock()
+
+	// Dispatch ban command to remote Enforcers in ev.TargetGroup (e.g. Iran tunnel servers v1, v2)
+	// Even if alreadyEnforcedLocally on a standalone Iran panel, publishing only when needed avoids duplicate local call.
+	if !alreadyEnforcedLocally {
+		s.PublishCommand(models.EnforcerCommand{
+			Action:      "ban",
+			IPs:         ev.BannedIPs,
+			DurationSec: durSec,
+			Reason:      ev.PanelName + ":" + ev.Email,
+			TargetGroup: ev.TargetGroup,
+		})
+	}
+
+	if cb != nil {
+		go cb(ev)
+	}
+}
+
+// UnbanByEvent unbans all IPs associated with a specific ViolationEvent ID (triggered by Telegram inline button).
+func (s *Server) UnbanByEvent(eventID string) (ips []string, email, panelName string, ok bool) {
+	s.mu.Lock()
+	ref, exists := s.eventIPs[eventID]
+	if !exists || len(ref.IPs) == 0 {
+		s.mu.Unlock()
+		return nil, "", "", false
+	}
+	for _, ip := range ref.IPs {
+		delete(s.activeBans, ip)
+	}
+	s.mu.Unlock()
+
+	s.PublishCommand(models.EnforcerCommand{
+		Action:      "unban",
+		IPs:         ref.IPs,
+		TargetGroup: ref.TargetGroup,
+	})
+	return ref.IPs, ref.Email, ref.PanelName, true
+}
+
+// UnbanIP unbans a single IP across all Enforcer groups.
+func (s *Server) UnbanIP(ip string) bool {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return false
+	}
+	s.mu.Lock()
+	ban, existed := s.activeBans[ip]
+	delete(s.activeBans, ip)
+	s.mu.Unlock()
+
+	group := "*"
+	if existed && ban.TargetGroup != "" {
+		group = ban.TargetGroup
+	}
+	s.PublishCommand(models.EnforcerCommand{
+		Action:      "unban",
+		IPs:         []string{ip},
+		TargetGroup: group,
+	})
+	return true
+}
+
+// UnbanAll clears all active bans across every Panel and Iran Enforcer.
+func (s *Server) UnbanAll() int {
+	s.mu.Lock()
+	count := len(s.activeBans)
+	s.activeBans = make(map[string]models.ActiveBan)
+	s.mu.Unlock()
+
+	s.PublishCommand(models.EnforcerCommand{
+		Action:      "unban_all",
+		TargetGroup: "*",
+	})
+	return count
+}
+
+func (s *Server) PublishCommand(cmd models.EnforcerCommand) {
+	s.mu.Lock()
+	s.seq++
+	cmd.Seq = s.seq
+	cmd.CreatedAt = time.Now().Unix()
+	s.commands = append(s.commands, cmd)
+	if len(s.commands) > maxCommandHistory {
+		s.commands = s.commands[len(s.commands)-maxCommandHistory:]
+	}
+
+	waiters := make([]chan struct{}, 0, len(s.waiters))
+	for ch := range s.waiters {
+		waiters = append(waiters, ch)
+		delete(s.waiters, ch)
+	}
+	localHook := s.localExec
+	s.mu.Unlock()
+
+	for _, ch := range waiters {
+		close(ch)
+	}
+	if localHook != nil {
+		localHook(cmd)
+	}
+}
+
+func (s *Server) CurrentSeq() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seq
+}
+
+func (s *Server) ListAgents() []models.AgentHeartbeat {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]models.AgentHeartbeat, 0, len(s.agents))
+	for _, a := range s.agents {
+		out = append(out, a)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].AgentID < out[j].AgentID
+	})
+	return out
+}
+
+func (s *Server) ListActiveBans() []models.ActiveBan {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	out := make([]models.ActiveBan, 0, len(s.activeBans))
+	for ip, b := range s.activeBans {
+		if now.After(b.ExpiresAt) {
+			delete(s.activeBans, ip)
+			continue
+		}
+		out = append(out, b)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ExpiresAt.Before(out[j].ExpiresAt)
+	})
+	return out
+}
+
+func (s *Server) GetProtectedIPs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]string, 0, len(s.protectedIPs))
+	for ip := range s.protectedIPs {
+		out = append(out, ip)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *Server) collectCommandsSince(group string, since uint64) ([]models.EnforcerCommand, uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var matched []models.EnforcerCommand
+	for _, c := range s.commands {
+		if c.Seq <= since {
+			continue
+		}
+		if c.TargetGroup == "" || c.TargetGroup == "*" || group == "" || c.TargetGroup == group {
+			matched = append(matched, c)
+		}
+	}
+	return matched, s.seq
+}
+
+func (s *Server) addWaiter() chan struct{} {
+	ch := make(chan struct{})
+	s.mu.Lock()
+	s.waiters[ch] = struct{}{}
+	s.mu.Unlock()
+	return ch
+}
+
+func (s *Server) removeWaiter(ch chan struct{}) {
+	s.mu.Lock()
+	delete(s.waiters, ch)
+	s.mu.Unlock()
+}
+
+func (s *Server) pruneExpired() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for ip, b := range s.activeBans {
+		if now.After(b.ExpiresAt) {
+			delete(s.activeBans, ip)
+		}
+	}
+	for id, ref := range s.eventIPs {
+		if now.Sub(ref.CreatedAt) > 24*time.Hour {
+			delete(s.eventIPs, id)
+		}
+	}
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(v)
+}

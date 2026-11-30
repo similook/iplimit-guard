@@ -1,0 +1,33 @@
+# ۲. نمونه تنظیمات پنل مستقل داخل ایران (سنایی قدیمی v2.8.11 / v2.9.2 با اوت‌باند تانل)
+agent_id: "iran-panel-1"
+agent_name: "پنل ایران ۱"
+target_group: "iran-panel-1"
+
+roles:
+  hub: false
+  panel: true
+  enforcer: true
+
+hub_client:
+  hub_url: "http://IP_SERVER_KHAREJ:18080"
+  secret_token: "CHANGE_ME_STRONG_SECRET"
+  proxy_url: ""              # اختیاری: مثلاً socks5://127.0.0.1:10808 در صورت نیاز
+
+panel:
+  db_path: "/etc/x-ui/x-ui.db"
+  xray_config_path: "/usr/local/x-ui/bin/config.json"
+  scan_interval_sec: 5
+  active_window_sec: 50
+  slot_hold_sec: 75
+  default_limit_ip: 0
+  ban_minutes: 10
+  selection_strategy: "ban_newest"
+
+enforcer:
+  ipset_v4_name: "iplimit_v4"
+  ipset_v6_name: "iplimit_v6"
+  exempt_ports:
+    - 22
+  kill_sockets: true
+
+state_file: "/etc/iplimit-guard/state.json"

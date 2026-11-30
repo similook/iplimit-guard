@@ -1,0 +1,537 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/url"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"iplimit-guard/internal/bot"
+	"iplimit-guard/internal/config"
+	"iplimit-guard/internal/firewall"
+	"iplimit-guard/internal/hub"
+	"iplimit-guard/internal/limiter"
+	"iplimit-guard/internal/models"
+	"iplimit-guard/internal/sanaei"
+)
+
+const version = "1.0.0"
+
+func main() {
+	log.SetFlags(log.LstdFlags)
+
+	if len(os.Args) < 2 {
+		runDaemon([]string{})
+		return
+	}
+
+	switch os.Args[1] {
+	case "run":
+		runDaemon(os.Args[2:])
+	case "enable-online-stats":
+		runEnableOnlineStats(os.Args[2:])
+	case "check":
+		runCheck(os.Args[2:])
+	case "uninstall":
+		runUninstall(os.Args[2:])
+	case "version", "-v", "--version":
+		fmt.Printf("iplimit-guard v%s\n", version)
+	default:
+		// Allow passing flags directly, e.g. `iplimit-guard -config /etc/iplimit-guard/config.yaml`
+		if strings.HasPrefix(os.Args[1], "-") {
+			runDaemon(os.Args[1:])
+		} else {
+			printUsage()
+			os.Exit(1)
+		}
+	}
+}
+
+func printUsage() {
+	fmt.Printf(`iplimit-guard v%s — Lightweight Multi-Panel IP Limiter for 3x-ui (Sanaei)
+
+Usage:
+  iplimit-guard run -config /etc/iplimit-guard/config.yaml
+  iplimit-guard check -config /etc/iplimit-guard/config.yaml
+  iplimit-guard enable-online-stats -db /etc/x-ui/x-ui.db
+  iplimit-guard uninstall
+  iplimit-guard version
+`, version)
+}
+
+func runUninstall(args []string) {
+	fs := flag.NewFlagSet("uninstall", flag.ExitOnError)
+	cfgPath := fs.String("config", "/etc/iplimit-guard/config.yaml", "Path to config.yaml")
+	_ = fs.Parse(args)
+
+	setV4, setV6 := "iplimit_v4", "iplimit_v6"
+	if cfg, err := config.Load(*cfgPath); err == nil {
+		setV4 = cfg.Enforcer.IPSetV4Name
+		setV6 = cfg.Enforcer.IPSetV6Name
+	}
+
+	fmt.Println("[*] پاکسازی کامل قوانین iptables و ipset...")
+	firewall.CleanupFirewallRules(setV4, setV6)
+	fmt.Println("✅ قوانین فایروال و جدول‌های ipset پاکسازی شدند.")
+}
+
+func runEnableOnlineStats(args []string) {
+	fs := flag.NewFlagSet("enable-online-stats", flag.ExitOnError)
+	dbPath := fs.String("db", "/etc/x-ui/x-ui.db", "Path to 3x-ui SQLite database")
+	_ = fs.Parse(args)
+
+	changed, backupPath, err := sanaei.EnableStatsUserOnline(*dbPath)
+	if err != nil {
+		log.Fatalf("[ERROR] Failed to update %s: %v", *dbPath, err)
+	}
+	if !changed {
+		fmt.Println("✅ statsUserOnline is already enabled in xrayTemplateConfig (no changes needed).")
+		return
+	}
+	fmt.Printf("✅ Enabled statsUserOnline=true in %s (backup saved at: %s)\n", *dbPath, backupPath)
+	fmt.Println("🔄 Please restart x-ui once (`x-ui restart` or `systemctl restart x-ui`) so Xray reloads the policy.")
+}
+
+func runCheck(args []string) {
+	fs := flag.NewFlagSet("check", flag.ExitOnError)
+	cfgPath := fs.String("config", "/etc/iplimit-guard/config.yaml", "Path to config.yaml")
+	_ = fs.Parse(args)
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		log.Fatalf("❌ خطا در خواندن فایل تنظیمات: %v", err)
+	}
+
+	fmt.Printf("🔍 بررسی سلامت تنظیمات [%s - %s]\n", cfg.AgentName, cfg.AgentID)
+	fmt.Printf("   نقش‌های فعال: Hub=%v | Panel=%v | Enforcer=%v | گروه=%s\n",
+		cfg.Roles.Hub, cfg.Roles.Panel, cfg.Roles.Enforcer, cfg.TargetGroup)
+
+	if cfg.Roles.Panel {
+		reader := sanaei.NewDBReader(cfg.Panel.DBPath, cfg.Panel.XrayConfigPath)
+		clients, apiAddr, protIPs, panelVer, dbErr := reader.LoadSnapshot()
+		if dbErr != nil {
+			fmt.Printf("❌ خطا در خواندن دیتابیس سنایی (%s): %v\n", cfg.Panel.DBPath, dbErr)
+		} else {
+			limitedCount := 0
+			for _, c := range clients {
+				if c.Enable && (c.LimitIP > 0 || cfg.Panel.DefaultLimitIP > 0) {
+					limitedCount++
+				}
+			}
+			fmt.Printf("✅ دیتابیس سنایی (%s): %d کاربر کل | %d کاربر دارای محدودیت آی‌پی فعال\n",
+				panelVer, len(clients), limitedCount)
+			fmt.Printf("🛡 آی‌پی‌های تانل/اوت‌باند استخراج‌شده خودکار برای لیست سفید: %v\n", protIPs)
+
+			if cfg.Panel.XrayAPIServer != "" {
+				apiAddr = cfg.Panel.XrayAPIServer
+			}
+			xcli := sanaei.NewXrayStatsClient()
+			defer xcli.Close()
+			online, xErr := xcli.GetOnlineUserIPs(context.Background(), apiAddr)
+			if xErr != nil {
+				fmt.Printf("⚠️ خطا در دریافت آمار زنده از Xray API (%s): %v\n", apiAddr, xErr)
+				fmt.Println("   (اگر پنل سری v2.8/v2.9 است دستور `iplimit-guard enable-online-stats` و سپس `systemctl restart x-ui` را اجرا کنید)")
+			} else {
+				fmt.Printf("✅ اتصال به Xray API (%s): برقرار — %d کاربر هم‌اکنون آنلاین\n", apiAddr, len(online))
+			}
+		}
+	}
+
+	if !cfg.Roles.Hub && cfg.HubConn.HubURL != "" {
+		cli, cErr := hub.NewClient(cfg.HubConn.HubURL, cfg.HubConn.SecretToken, cfg.HubConn.ProxyURL, cfg.TargetGroup)
+		if cErr != nil {
+			fmt.Printf("❌ خطا در تنظیم کلاینت هاب: %v\n", cErr)
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			defer cancel()
+			_, hbErr := cli.SendHeartbeat(ctx, models.AgentHeartbeat{
+				AgentID:     cfg.AgentID,
+				AgentName:   cfg.AgentName,
+				Role:        describeRoles(cfg.Roles),
+				TargetGroup: cfg.TargetGroup,
+			})
+			if hbErr != nil {
+				fmt.Printf("❌ خطا در اتصال به هاب مرکزی (%s): %v\n", cfg.HubConn.HubURL, hbErr)
+			} else {
+				fmt.Printf("✅ اتصال به هاب مرکزی (%s): برقرار و احراز هویت موفق\n", cfg.HubConn.HubURL)
+			}
+		}
+	}
+}
+
+func runDaemon(args []string) {
+	fs := flag.NewFlagSet("run", flag.ExitOnError)
+	cfgPath := fs.String("config", "/etc/iplimit-guard/config.yaml", "Path to config.yaml")
+	_ = fs.Parse(args)
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		log.Fatalf("[FATAL] %v", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// Collect automatic protected IPs & exempt ports (Hub host/port, ListenAddr port, configured ProtectedIPs)
+	initialProtected := append([]string{}, cfg.Enforcer.ProtectedIPs...)
+	exemptPorts := append([]int{}, cfg.Enforcer.ExemptPorts...)
+
+	if port := extractPort(cfg.Hub.ListenAddr); port > 0 {
+		exemptPorts = append(exemptPorts, port)
+	}
+	if host, port := extractURLHostPort(cfg.HubConn.HubURL); host != "" {
+		if ip := net.ParseIP(host); ip != nil {
+			initialProtected = append(initialProtected, ip.String())
+		} else if addrs, rErr := net.LookupHost(host); rErr == nil {
+			initialProtected = append(initialProtected, addrs...)
+		}
+		if port > 0 {
+			exemptPorts = append(exemptPorts, port)
+		}
+	}
+
+	state := config.NewRuntimeState(
+		cfg.StateFile,
+		cfg.Panel.BanMinutes,
+		cfg.Panel.SelectionStrategy,
+		initialProtected,
+	)
+
+	var enforcer *firewall.IPSetEnforcer
+	if cfg.Roles.Enforcer {
+		enforcer = firewall.NewIPSetEnforcer(
+			cfg.Enforcer.IPSetV4Name,
+			cfg.Enforcer.IPSetV6Name,
+			exemptPorts,
+			initialProtected,
+			cfg.Enforcer.KillSockets,
+			cfg.Enforcer.DryRun,
+		)
+		if err := enforcer.Setup(); err != nil {
+			log.Fatalf("[FATAL] Enforcer setup failed: %v", err)
+		}
+		// Periodic self-healing check (every 60s) in case iptables/ufw was reloaded externally
+		go func() {
+			t := time.NewTicker(60 * time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+					if sErr := enforcer.Setup(); sErr != nil {
+						log.Printf("[Enforcer] Self-check warning: %v", sErr)
+					}
+				}
+			}
+		}()
+	}
+
+	var engine *limiter.Engine
+	if cfg.Roles.Panel {
+		engine = limiter.NewEngine(
+			cfg.AgentID,
+			cfg.AgentName,
+			cfg.TargetGroup,
+			cfg.Panel.ActiveWindowSec,
+			cfg.Panel.SlotHoldSec,
+		)
+	}
+
+	// Shared command executor for local Enforcer / Engine
+	executeLocalCommand := func(cmd models.EnforcerCommand) {
+		if cmd.TargetGroup != "" && cmd.TargetGroup != "*" && cmd.TargetGroup != cfg.TargetGroup {
+			return
+		}
+		switch cmd.Action {
+		case "ban":
+			if enforcer != nil {
+				n := enforcer.BanIPs(cmd.IPs, cmd.DurationSec)
+				log.Printf("[Enforcer] Applied kernel ban on %d IPs (%v) for %ds [reason: %s]", n, cmd.IPs, cmd.DurationSec, cmd.Reason)
+			}
+		case "unban":
+			if enforcer != nil {
+				enforcer.UnbanIPs(cmd.IPs)
+			}
+			if engine != nil {
+				engine.ClearBans(cmd.IPs)
+			}
+			log.Printf("[Enforcer] Unbanned IPs: %v", cmd.IPs)
+		case "unban_all":
+			if enforcer != nil {
+				enforcer.UnbanAll()
+			}
+			if engine != nil {
+				engine.ClearAllBans()
+			}
+			log.Printf("[Enforcer] Flushed ALL active IP bans")
+		case "sync_whitelist":
+			if enforcer != nil && len(cmd.IPs) > 0 {
+				enforcer.AddProtectedIPs(cmd.IPs)
+			}
+		}
+	}
+
+	var hubSrv *hub.Server
+	var tgBot *bot.Bot
+	if cfg.Roles.Hub {
+		hubSrv = hub.NewServer(cfg.Hub.ListenAddr, cfg.Hub.SecretToken, state)
+		hubSrv.SetLocalCommandHook(executeLocalCommand)
+
+		if cfg.Hub.BotToken != "" {
+			var bErr error
+			tgBot, bErr = bot.NewBot(cfg.Hub.BotToken, cfg.Hub.AdminChatIDs, cfg.Hub.BotProxyURL, hubSrv, state)
+			if bErr != nil {
+				log.Fatalf("[FATAL] Telegram Bot init error: %v", bErr)
+			}
+			tgBot.SetLocalUnbanHook(func(ips []string, all bool) {
+				if engine != nil {
+					if all {
+						engine.ClearAllBans()
+					} else {
+						engine.ClearBans(ips)
+					}
+				}
+			})
+			hubSrv.SetViolationHandler(tgBot.NotifyViolation)
+			go tgBot.Run(ctx)
+		}
+
+		go func() {
+			if sErr := hubSrv.Start(ctx); sErr != nil {
+				log.Fatalf("[FATAL] Hub HTTP server failed: %v", sErr)
+			}
+		}()
+	}
+
+	var hubCli *hub.Client
+	if !cfg.Roles.Hub && strings.TrimSpace(cfg.HubConn.HubURL) != "" {
+		var cErr error
+		hubCli, cErr = hub.NewClient(cfg.HubConn.HubURL, cfg.HubConn.SecretToken, cfg.HubConn.ProxyURL, cfg.TargetGroup)
+		if cErr != nil {
+			log.Fatalf("[FATAL] Hub client init failed: %v", cErr)
+		}
+		go hubCli.RunPollLoop(ctx, executeLocalCommand)
+	}
+
+	// Telemetry atomics for heartbeats
+	var lastOnlineUsers atomic.Int64
+	var lastXrayOK atomic.Bool
+	var lastPanelVer atomic.Value
+	lastPanelVer.Store("")
+	var latestProtected atomic.Value
+	latestProtected.Store(initialProtected)
+
+	// Heartbeat loop (for both local Hub registration & remote Hub reporting)
+	go func() {
+		sendHB := func() {
+			activeBans := 0
+			if enforcer != nil {
+				activeBans = enforcer.ActiveCount()
+			} else if engine != nil {
+				activeBans = engine.ActiveBanCount()
+			}
+			pVer, _ := lastPanelVer.Load().(string)
+			prot, _ := latestProtected.Load().([]string)
+
+			hb := models.AgentHeartbeat{
+				AgentID:      cfg.AgentID,
+				AgentName:    cfg.AgentName,
+				Role:         describeRoles(cfg.Roles),
+				TargetGroup:  cfg.TargetGroup,
+				PanelVersion: pVer,
+				OnlineUsers:  int(lastOnlineUsers.Load()),
+				ActiveBans:   activeBans,
+				XrayAPIOK:    lastXrayOK.Load(),
+				ProtectedIPs: prot,
+			}
+
+			if hubSrv != nil {
+				hubSrv.RegisterHeartbeat(hb)
+			} else if hubCli != nil {
+				hbCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+				globalProt, err := hubCli.SendHeartbeat(hbCtx, hb)
+				cancel()
+				if err != nil {
+					log.Printf("[HubClient] Heartbeat warning: %v", err)
+				} else if enforcer != nil && len(globalProt) > 0 {
+					enforcer.AddProtectedIPs(globalProt)
+				}
+			}
+		}
+
+		sendHB()
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				sendHB()
+			}
+		}
+	}()
+
+	// Panel Scanner Loop (runs if Roles.Panel == true)
+	if cfg.Roles.Panel {
+		go func() {
+			dbReader := sanaei.NewDBReader(cfg.Panel.DBPath, cfg.Panel.XrayConfigPath)
+			xrayCli := sanaei.NewXrayStatsClient()
+			defer xrayCli.Close()
+			logTailer := sanaei.NewAccessLogTailer(cfg.Panel.AccessLogPath)
+
+			interval := time.Duration(cfg.Panel.ScanIntervalSec) * time.Second
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+
+			scanOnce := func() {
+				clients, autoAPIAddr, dbProtIPs, panelVer, err := dbReader.LoadSnapshot()
+				if err != nil {
+					log.Printf("[Panel] DB read warning: %v", err)
+					return
+				}
+				lastPanelVer.Store(panelVer)
+
+				mergedProt := append([]string{}, initialProtected...)
+				mergedProt = append(mergedProt, dbProtIPs...)
+
+				// Pull latest dynamic settings (either from local Hub state or remote HubClient)
+				dyn := state.Get()
+				if hubCli != nil {
+					if remoteDyn, ok := hubCli.LatestSettings(); ok {
+						dyn = remoteDyn
+					}
+				}
+				mergedProt = append(mergedProt, dyn.ExtraWhitelist...)
+				latestProtected.Store(mergedProt)
+				if enforcer != nil && len(dbProtIPs) > 0 {
+					enforcer.AddProtectedIPs(dbProtIPs)
+				}
+
+				apiAddr := cfg.Panel.XrayAPIServer
+				if apiAddr == "" {
+					apiAddr = autoAPIAddr
+				}
+
+				observed, apiErr := xrayCli.GetOnlineUserIPs(ctx, apiAddr)
+				if apiErr == nil {
+					lastXrayOK.Store(true)
+				} else {
+					lastXrayOK.Store(false)
+					// Try optional access.log fallback if configured
+					if logObs, lErr := logTailer.ReadNewObservations(); lErr == nil && len(logObs) > 0 {
+						observed = logObs
+					} else {
+						log.Printf("[Panel] Xray Stats API (%s) unavailable: %v", apiAddr, apiErr)
+						return
+					}
+				}
+
+				lastOnlineUsers.Store(int64(len(observed)))
+
+				defLimit := cfg.Panel.DefaultLimitIP
+				if panelOverride, ok := dyn.PanelDefaultLimitIP[cfg.AgentID]; ok && panelOverride > 0 {
+					defLimit = panelOverride
+				}
+
+				allow := limiter.NewAllowlist(mergedProt...)
+				violations := engine.Evaluate(limiter.EvaluateParams{
+					NowUnix:           time.Now().Unix(),
+					Observed:          observed,
+					Clients:           clients,
+					DefaultLimitIP:    defLimit,
+					BanMinutes:        dyn.BanMinutes,
+					SelectionStrategy: dyn.SelectionStrategy,
+					Allowlist:         allow,
+				})
+
+				for _, ev := range violations {
+					log.Printf("[LIMIT_IP] Panel=%s User=%q UID=%s Limit=%d Live=%d Banned=%v (%dm)",
+						ev.PanelName, ev.Email, ev.UID, ev.LimitIP, ev.TotalLiveIPs, ev.BannedIPs, ev.BanMinutes)
+
+					localApplied := false
+					if enforcer != nil {
+						enforcer.BanIPs(ev.BannedIPs, ev.BanSeconds)
+						localApplied = true
+					}
+
+					if hubSrv != nil {
+						hubSrv.ProcessViolation(ev, localApplied)
+					} else if hubCli != nil {
+						go func(event models.ViolationEvent, enforced bool) {
+							rCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+							defer cancel()
+							if rErr := hubCli.ReportViolation(rCtx, event, enforced); rErr != nil {
+								log.Printf("[HubClient] Failed to report violation to Hub: %v", rErr)
+							}
+						}(ev, localApplied)
+					}
+				}
+			}
+
+			scanOnce()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					scanOnce()
+				}
+			}
+		}()
+	}
+
+	log.Printf("[iplimit-guard v%s] Running agent=%q (%s) roles=%s group=%s",
+		version, cfg.AgentName, cfg.AgentID, describeRoles(cfg.Roles), cfg.TargetGroup)
+
+	<-ctx.Done()
+	log.Println("[iplimit-guard] Shutting down cleanly...")
+}
+
+func describeRoles(r config.RolesConfig) string {
+	var parts []string
+	if r.Hub {
+		parts = append(parts, "hub")
+	}
+	if r.Panel {
+		parts = append(parts, "panel")
+	}
+	if r.Enforcer {
+		parts = append(parts, "enforcer")
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, "+")
+}
+
+func extractPort(hostPort string) int {
+	_, portStr, err := net.SplitHostPort(strings.TrimSpace(hostPort))
+	if err != nil {
+		return 0
+	}
+	p, _ := strconv.Atoi(portStr)
+	return p
+}
+
+func extractURLHostPort(rawURL string) (string, int) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return "", 0
+	}
+	if h, pStr, splitErr := net.SplitHostPort(u.Host); splitErr == nil {
+		p, _ := strconv.Atoi(pStr)
+		return h, p
+	}
+	return u.Host, 0
+}

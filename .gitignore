@@ -1,0 +1,8 @@
+# Never commit user's local panel config dumps or secrets!
+*.txt
+*.db
+*.db-*
+*.bak*
+config.yaml
+state.json
+*.exe

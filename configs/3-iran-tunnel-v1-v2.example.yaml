@@ -1,0 +1,22 @@
+# ۳. نمونه تنظیمات سرورهای تانل ایران بدون پنل (مثل سرورهای v1 و v2 متصل به پنل مادر خارج v3.7.0)
+agent_id: "iran-tun-v1"
+agent_name: "تانل ایران v1"
+target_group: "kharej-cluster"   # باید هم‌نام target_group پنل مادر خارج باشد
+
+roles:
+  hub: false
+  panel: false
+  enforcer: true
+
+hub_client:
+  hub_url: "http://IP_SERVER_KHAREJ:18080"
+  secret_token: "CHANGE_ME_STRONG_SECRET"
+
+enforcer:
+  ipset_v4_name: "iplimit_v4"
+  ipset_v6_name: "iplimit_v6"
+  exempt_ports:
+    - 22
+  kill_sockets: true
+
+state_file: "/etc/iplimit-guard/state.json"

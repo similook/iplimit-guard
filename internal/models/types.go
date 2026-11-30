@@ -1,0 +1,90 @@
+package models
+
+import "time"
+
+// ClientInfo holds normalized user metadata read from Sanaei's x-ui.db
+// (compatible with both v2.x inbounds.settings JSON and v3.x schemas).
+type ClientInfo struct {
+	Email       string `json:"email"`
+	UID         string `json:"uid"`         // UUID (vless/vmess) or password (trojan/ss)
+	SubID       string `json:"sub_id"`      // Subscription ID if configured
+	LimitIP     int    `json:"limit_ip"`    // Configured limitIp in Sanaei (0 = unlimited unless panel default set)
+	Enable      bool   `json:"enable"`      // Whether client is enabled
+	InboundID   int    `json:"inbound_id"`  // Owning inbound ID
+	InboundTag  string `json:"inbound_tag"` // Owning inbound tag
+	InboundPort int    `json:"inbound_port"`
+	Protocol    string `json:"protocol"`
+}
+
+// LiveIP represents an active client IP observed from Xray Stats API or access log.
+type LiveIP struct {
+	IP        string `json:"ip"`
+	LastSeen  int64  `json:"last_seen"`  // Unix timestamp (seconds) from Xray
+	FirstSeen int64  `json:"first_seen"` // Unix timestamp when our tracker first saw this active session
+}
+
+// ViolationEvent is emitted when a client exceeds their allowed IP count.
+type ViolationEvent struct {
+	EventID       string   `json:"event_id"`
+	PanelID       string   `json:"panel_id"`
+	PanelName     string   `json:"panel_name"`
+	TargetGroup   string   `json:"target_group"` // Which enforcer group should block these IPs (e.g. "kharej-cluster" or local panel ID)
+	Email         string   `json:"email"`
+	UID           string   `json:"uid"`
+	SubID         string   `json:"sub_id,omitempty"`
+	InboundTag    string   `json:"inbound_tag,omitempty"`
+	LimitIP       int      `json:"limit_ip"`
+	TotalLiveIPs  int      `json:"total_live_ips"`
+	AllowedIPs    []string `json:"allowed_ips"`
+	BannedIPs     []string `json:"banned_ips"`
+	BanMinutes    int      `json:"ban_minutes"`
+	BanSeconds    int      `json:"ban_seconds"`
+	Timestamp     int64    `json:"timestamp"`
+}
+
+// ActiveBan tracks a currently active IP ban in the central hub / local engine.
+type ActiveBan struct {
+	IP          string    `json:"ip"`
+	Email       string    `json:"email"`
+	UID         string    `json:"uid"`
+	PanelID     string    `json:"panel_id"`
+	PanelName   string    `json:"panel_name"`
+	TargetGroup string    `json:"target_group"`
+	BannedAt    time.Time `json:"banned_at"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	EventID     string    `json:"event_id"`
+}
+
+// EnforcerCommand is dispatched to Iran Enforcers (or Standalone Iran Panels)
+// via instant Long-Polling or local execution.
+type EnforcerCommand struct {
+	Seq         uint64   `json:"seq"`
+	Action      string   `json:"action"` // "ban", "unban", "unban_all", "sync_whitelist"
+	IPs         []string `json:"ips,omitempty"`
+	DurationSec int      `json:"duration_sec,omitempty"`
+	Reason      string   `json:"reason,omitempty"`
+	TargetGroup string   `json:"target_group,omitempty"`
+	CreatedAt   int64    `json:"created_at"`
+}
+
+// AgentHeartbeat reports status of each connected Panel or Iran Tunnel Enforcer to the Hub.
+type AgentHeartbeat struct {
+	AgentID       string   `json:"agent_id"`
+	AgentName     string   `json:"agent_name"`
+	Role          string   `json:"role"` // "panel+enforcer", "hub+panel", "enforcer"
+	TargetGroup   string   `json:"target_group"`
+	PanelVersion  string   `json:"panel_version,omitempty"`
+	OnlineUsers   int      `json:"online_users"`
+	ActiveBans    int      `json:"active_bans"`
+	XrayAPIOK     bool     `json:"xray_api_ok"`
+	ProtectedIPs  []string `json:"protected_ips,omitempty"` // Auto-discovered server/outbound IPs to merge into global whitelist
+	LastSeenUnix  int64    `json:"last_seen_unix"`
+}
+
+// DynamicSettings holds settings changeable live from the Telegram Bot.
+type DynamicSettings struct {
+	BanMinutes          int            `json:"ban_minutes"`
+	SelectionStrategy   string         `json:"selection_strategy"` // "ban_newest" (default) or "ban_oldest"
+	ExtraWhitelist      []string       `json:"extra_whitelist"`
+	PanelDefaultLimitIP map[string]int `json:"panel_default_limit_ip"` // Optional fallback limitIp per panel_id when client's limitIp == 0
+}

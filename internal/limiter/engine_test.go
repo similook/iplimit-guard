@@ -1,0 +1,130 @@
+package limiter
+
+import (
+	"reflect"
+	"sort"
+	"testing"
+
+	"iplimit-guard/internal/models"
+)
+
+func TestBanNewestAndTenMinuteResetCycle(t *testing.T) {
+	eng := NewEngine("iran-1", "ایران ۱", "iran-1", 50, 75)
+	allow := NewAllowlist("185.155.8.205") // Outbound tunnel IP
+
+	clients := map[string]models.ClientInfo{
+		"Meti mmdzade": {
+			Email:   "Meti mmdzade",
+			UID:     "ee109fbc-0e72-49af-80f7-0f9b737a1a6b",
+			LimitIP: 1,
+			Enable:  true,
+		},
+	}
+
+	t0 := int64(1700000000)
+
+	// Step 1: Original legitimate user connects first (5.120.1.1) + tunnel/CDN IPs appear -> 0 violations
+	evs := eng.Evaluate(EvaluateParams{
+		NowUnix: t0,
+		Observed: map[string]map[string]int64{
+			"Meti mmdzade": {
+				"5.120.1.1":     t0,
+				"185.155.8.205": t0, // Tunnel IP -> must be ignored!
+				"104.16.10.25":  t0, // Cloudflare IP -> must be ignored!
+			},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	if len(evs) != 0 {
+		t.Fatalf("expected 0 violations when 1 real user + whitelisted tunnel/CDN IPs connect, got %+v", evs)
+	}
+
+	// Step 2: 5 seconds later, 3 unauthorized extra IPs connect simultaneously!
+	t1 := t0 + 5
+	evs = eng.Evaluate(EvaluateParams{
+		NowUnix: t1,
+		Observed: map[string]map[string]int64{
+			"Meti mmdzade": {
+				"5.120.1.1": t1,
+				"91.98.1.2": t1,
+				"2.180.1.3": t1,
+				"37.98.1.4": t1,
+			},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	if len(evs) != 1 {
+		t.Fatalf("expected 1 consolidated violation event, got %d", len(evs))
+	}
+	ev := evs[0]
+	if ev.LimitIP != 1 || ev.TotalLiveIPs != 4 || len(ev.BannedIPs) != 3 {
+		t.Fatalf("unexpected violation counts: %+v", ev)
+	}
+	if len(ev.AllowedIPs) != 1 || ev.AllowedIPs[0] != "5.120.1.1" {
+		t.Fatalf("expected original IP 5.120.1.1 to stay allowed, got %v", ev.AllowedIPs)
+	}
+	gotBanned := append([]string{}, ev.BannedIPs...)
+	sort.Strings(gotBanned)
+	wantBanned := []string{"2.180.1.3", "37.98.1.4", "91.98.1.2"}
+	if !reflect.DeepEqual(gotBanned, wantBanned) {
+		t.Fatalf("expected banned IPs %v, got %v", wantBanned, gotBanned)
+	}
+
+	// Step 3: During the 10-minute ban window (e.g. T+20s), leftover Xray OnlineMap sightings do NOT spam duplicate alerts
+	t2 := t1 + 20
+	evs = eng.Evaluate(EvaluateParams{
+		NowUnix: t2,
+		Observed: map[string]map[string]int64{
+			"Meti mmdzade": {
+				"5.120.1.1": t2,
+				"91.98.1.2": t1,
+			},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	if len(evs) != 0 {
+		t.Fatalf("expected duplicate alert suppression during active 10m ban, got %+v", evs)
+	}
+
+	// Step 4: After 10 minutes (601s later), ban automatically resets!
+	// Original user 5.120.1.1 is still online, and 91.98.1.2 tests its luck again -> immediately re-banned for 10m!
+	t3 := t1 + 601
+	evs = eng.Evaluate(EvaluateParams{
+		NowUnix: t3,
+		Observed: map[string]map[string]int64{
+			"Meti mmdzade": {
+				"5.120.1.1": t3 - 10, // Kept alive
+			},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	// Refresh 5.120.1.1 first, then at t3+2 91.98.1.2 reconnects
+	evs = eng.Evaluate(EvaluateParams{
+		NowUnix: t3 + 2,
+		Observed: map[string]map[string]int64{
+			"Meti mmdzade": {
+				"5.120.1.1": t3 + 2,
+				"91.98.1.2": t3 + 2,
+			},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	if len(evs) != 1 || len(evs[0].BannedIPs) != 1 || evs[0].BannedIPs[0] != "91.98.1.2" {
+		t.Fatalf("expected returning abuser 91.98.1.2 to be re-banned after 10m reset, got %+v", evs)
+	}
+}
