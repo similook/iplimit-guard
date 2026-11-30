@@ -80,9 +80,9 @@ func runUninstall(args []string) {
 		setV6 = cfg.Enforcer.IPSetV6Name
 	}
 
-	fmt.Println("[*] پاکسازی کامل قوانین iptables و ipset...")
+	fmt.Println("[*] Cleaning up iptables rules and ipset tables...")
 	firewall.CleanupFirewallRules(setV4, setV6)
-	fmt.Println("✅ قوانین فایروال و جدول‌های ipset پاکسازی شدند.")
+	fmt.Println("[OK] Firewall rules and ipset tables removed.")
 }
 
 func runEnableOnlineStats(args []string) {
@@ -95,11 +95,11 @@ func runEnableOnlineStats(args []string) {
 		log.Fatalf("[ERROR] Failed to update %s: %v", *dbPath, err)
 	}
 	if !changed {
-		fmt.Println("✅ statsUserOnline is already enabled in xrayTemplateConfig (no changes needed).")
+		fmt.Println("[OK] statsUserOnline is already enabled in xrayTemplateConfig (no changes needed).")
 		return
 	}
-	fmt.Printf("✅ Enabled statsUserOnline=true in %s (backup saved at: %s)\n", *dbPath, backupPath)
-	fmt.Println("🔄 Please restart x-ui once (`x-ui restart` or `systemctl restart x-ui`) so Xray reloads the policy.")
+	fmt.Printf("[OK] Enabled statsUserOnline=true in %s (backup saved at: %s)\n", *dbPath, backupPath)
+	fmt.Println("[INFO] Please restart x-ui once (`systemctl restart x-ui`) so Xray reloads the policy.")
 }
 
 func runCheck(args []string) {
@@ -109,18 +109,18 @@ func runCheck(args []string) {
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
-		log.Fatalf("❌ خطا در خواندن فایل تنظیمات: %v", err)
+		log.Fatalf("[ERROR] Failed to read config: %v", err)
 	}
 
-	fmt.Printf("🔍 بررسی سلامت تنظیمات [%s - %s]\n", cfg.AgentName, cfg.AgentID)
-	fmt.Printf("   نقش‌های فعال: Hub=%v | Panel=%v | Enforcer=%v | گروه=%s\n",
+	fmt.Printf("[*] Health Check: %s (%s)\n", cfg.AgentName, cfg.AgentID)
+	fmt.Printf("    Roles: Hub=%v | Panel=%v | Enforcer=%v | Group=%s\n",
 		cfg.Roles.Hub, cfg.Roles.Panel, cfg.Roles.Enforcer, cfg.TargetGroup)
 
 	if cfg.Roles.Panel {
 		reader := sanaei.NewDBReader(cfg.Panel.DBPath, cfg.Panel.XrayConfigPath)
 		clients, apiAddr, protIPs, panelVer, dbErr := reader.LoadSnapshot()
 		if dbErr != nil {
-			fmt.Printf("❌ خطا در خواندن دیتابیس سنایی (%s): %v\n", cfg.Panel.DBPath, dbErr)
+			fmt.Printf("[FAIL] Sanaei DB (%s): %v\n", cfg.Panel.DBPath, dbErr)
 		} else {
 			limitedCount := 0
 			for _, c := range clients {
@@ -128,9 +128,9 @@ func runCheck(args []string) {
 					limitedCount++
 				}
 			}
-			fmt.Printf("✅ دیتابیس سنایی (%s): %d کاربر کل | %d کاربر دارای محدودیت آی‌پی فعال\n",
+			fmt.Printf("[OK]   Sanaei DB (%s): %d clients total | %d with active IP limit\n",
 				panelVer, len(clients), limitedCount)
-			fmt.Printf("🛡 آی‌پی‌های تانل/اوت‌باند استخراج‌شده خودکار برای لیست سفید: %v\n", protIPs)
+			fmt.Printf("[OK]   Auto-whitelisted tunnel/outbound IPs: %v\n", protIPs)
 
 			if cfg.Panel.XrayAPIServer != "" {
 				apiAddr = cfg.Panel.XrayAPIServer
@@ -139,10 +139,10 @@ func runCheck(args []string) {
 			defer xcli.Close()
 			online, xErr := xcli.GetOnlineUserIPs(context.Background(), apiAddr)
 			if xErr != nil {
-				fmt.Printf("⚠️ خطا در دریافت آمار زنده از Xray API (%s): %v\n", apiAddr, xErr)
-				fmt.Println("   (اگر پنل سری v2.8/v2.9 است دستور `iplimit-guard enable-online-stats` و سپس `systemctl restart x-ui` را اجرا کنید)")
+				fmt.Printf("[WARN] Xray API (%s): %v\n", apiAddr, xErr)
+				fmt.Println("       (On 3x-ui v2.8/v2.9 run `iplimit-guard enable-online-stats` then `systemctl restart x-ui`)")
 			} else {
-				fmt.Printf("✅ اتصال به Xray API (%s): برقرار — %d کاربر هم‌اکنون آنلاین\n", apiAddr, len(online))
+				fmt.Printf("[OK]   Xray API (%s): connected (%d users currently online)\n", apiAddr, len(online))
 			}
 		}
 	}
@@ -150,15 +150,15 @@ func runCheck(args []string) {
 	if cfg.Roles.Hub && strings.TrimSpace(cfg.Hub.BotToken) != "" {
 		tb, bErr := bot.NewBot(cfg.Hub.BotToken, cfg.Hub.AdminChatIDs, cfg.Hub.BotProxyURL, nil, nil)
 		if bErr != nil {
-			fmt.Printf("❌ خطا در ساخت کلاینت تلگرام (بررسی فرمت لینک پروکسی/vmess): %v\n", bErr)
+			fmt.Printf("[FAIL] Telegram client setup (check proxy/config link): %v\n", bErr)
 		} else {
 			tCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 			botUser, gErr := tb.CheckConnection(tCtx)
 			cancel()
 			if gErr != nil {
-				fmt.Printf("❌ خطا در اتصال به تلگرام: %v\n", gErr)
+				fmt.Printf("[FAIL] Telegram connection: %v\n", gErr)
 			} else {
-				fmt.Printf("✅ اتصال به ربات تلگرام برقرار شد: %s\n", botUser)
+				fmt.Printf("[OK]   Telegram Bot connected: %s\n", botUser)
 			}
 		}
 	}
@@ -166,7 +166,7 @@ func runCheck(args []string) {
 	if !cfg.Roles.Hub && cfg.HubConn.HubURL != "" {
 		cli, cErr := hub.NewClient(cfg.HubConn.HubURL, cfg.HubConn.SecretToken, cfg.HubConn.ProxyURL, cfg.TargetGroup)
 		if cErr != nil {
-			fmt.Printf("❌ خطا در تنظیم کلاینت هاب: %v\n", cErr)
+			fmt.Printf("[FAIL] Hub client setup: %v\n", cErr)
 		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 			defer cancel()
@@ -177,9 +177,9 @@ func runCheck(args []string) {
 				TargetGroup: cfg.TargetGroup,
 			})
 			if hbErr != nil {
-				fmt.Printf("❌ خطا در اتصال به هاب مرکزی (%s): %v\n", cfg.HubConn.HubURL, hbErr)
+				fmt.Printf("[FAIL] Central Hub (%s): %v\n", cfg.HubConn.HubURL, hbErr)
 			} else {
-				fmt.Printf("✅ اتصال به هاب مرکزی (%s): برقرار و احراز هویت موفق\n", cfg.HubConn.HubURL)
+				fmt.Printf("[OK]   Central Hub (%s): connected & authenticated\n", cfg.HubConn.HubURL)
 			}
 		}
 	}

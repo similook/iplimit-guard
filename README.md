@@ -1,39 +1,28 @@
-# 🛡 IPLimit-Guard — سیستم فوق‌سبک آی‌پی لیمیت پنل سنایی و تانل (تک‌سروره و چندپنله)
+# IPLimit-Guard
 
-سیستم هوشمند، بدون پیش‌نیاز (`Static Go Binary`) و فوق‌کم‌مصرف (رم زیر ۱۵ مگابایت و بار پردازنده `0.0%`) برای اعمال دقیق آی‌پی لیمیت روی پنل‌های سنایی قدیم (`v2.8.x` / `v2.9.x`) و جدید (`v3.7.0+`) به همراه اتصال مستقیم از طریق **هر نوع لینک کانفیگ (`vmess://`, `vless://`, `trojan://`, `reality`, `socks5://`)** به ربات تلگرام.
+Lightweight, zero-disk-wear, kernel-level (`ipset` + `iptables -t raw`) IP Limiter & Multi-Panel Telegram Bot for **3x-ui (Sanaei)** old (`v2.8` / `v2.9`) and new (`v3.x`) panels.
 
----
-
-## ⚡️ نصب سریع تک‌خطی (مستقیم از گیتهاب)
-
-روی سرور لینوکس خود دستور زیر را اجرا کنید:
+## One-Line Install
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/similook/iplimit-guard/main/scripts/install.sh)
 ```
 
-### 🗑 دستور آن‌اینستال و پاکسازی ۱۰۰٪ (حذف سرویس، فایروال و فایل‌ها)
+### Menu Flow
+1. **Main Menu:**
+   - `1. Install`
+   - `2. Uninstall`
+   - `3. Exit`
+2. **If `1` (Install):**
+   - `1. Outbound (Iran 3x-ui v2.x)`
+     - Asks if the server reaches GitHub directly (press **Enter** if yes, or paste any `vmess://` / `vless://` / `trojan://` / `socks5://` link to route both GitHub download & Telegram!).
+     - Choose Standalone Bot on this server or connect to a Foreign Central Hub.
+   - `2. New Version (3x-ui v3.x)`
+     - `1. Foreign Master Panel (Central Hub + Telegram Bot)`
+     - `2. Iran Node (Tunnel Enforcer)`
+
+## One-Line Uninstall
 
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/similook/iplimit-guard/main/scripts/install.sh) uninstall
 ```
-
----
-
-## 📋 گزینه‌های منوی نصب
-
-1. **گزینه ۱ — نصب تک‌سرور روی ایران اوت‌باندی (مناسب تست سریع یا پنل تکی داخل ایران):**
-   - نیازی به سرور دوم ندارد! هم مانیتور سنایی، هم فایروال کرنلی `ipset` و هم ربات تلگرام روی همین سرور بالا می‌آید.
-   - فقط توکن ربات، آیدی عددی ادمین و یک لینک معمولی **`vmess://` یا `vless://` یا `trojan://`** می‌دهید تا ربات بدون هیچ دردسری مستقیم به تلگرام وصل شود.
-2. **گزینه ۲ — نصب هاب مرکزی چندپنله روی سرور خارج (+ پنل مادر `v3.7.0`):**
-   - ربات تلگرام مرکزی روی سرور خارج بالا می‌آید و می‌تواند همزمان از چندین پنل ایران و خارج گزارش بگیرد و همه را مدیریت کند.
-3. **گزینه ۳ — اتصال پنل‌های مستقل ایران (`v2.8.11` / `v2.9.2`) به هاب سرور خارج**
-4. **گزینه ۴ — اتصال سرورهای تانل ایران بدون پنل (`v1` / `v2`) به هاب سرور خارج**
-
----
-
-## ✨ ویژگی‌های فنی
-
-- **بدون نیاز به روشن کردن `access.log`:** استخراج آنی آی‌پی‌های زنده از حافظه رم هسته Xray (صفر درصد فشار به هارد سرور).
-- **مسدودسازی کرنلی `ipset` در `raw PREROUTING`:** مسدودی ۱۰ دقیقه‌ای (قابل تغییر از داخل ربات) روی آی‌پی‌های جدیدِ غیرمجاز + قطع آنی کانکشن باز متخلف با `ss -K` و `conntrack -D` و ریست و تست مجدد خودکار پس از اتمام زمان.
-- **ایمنی ۱۰۰٪ تانل:** استخراج خودکار آی‌پی تمام اوت‌باندهای تانل، رنج‌های کلودفلر، شبکه لوکال و معافیت پورت SSH و پنل.

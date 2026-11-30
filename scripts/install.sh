@@ -5,6 +5,7 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 RED='\033[0;31m'
 CYAN='\033[0;36m'
+BOLD='\033[1m'
 NC='\033[0m'
 
 GITHUB_REPO="${GITHUB_REPO:-similook/iplimit-guard}"
@@ -20,17 +21,177 @@ CFG_DIR="/etc/iplimit-guard"
 CFG_FILE="${CFG_DIR}/config.yaml"
 SERVICE_FILE="/etc/systemd/system/iplimit-guard.service"
 
+TEMP_XRAY_PID=""
+TEMP_XRAY_CFG=""
+CURL_PROXY_ARGS=()
+
+cleanup_temp_proxy() {
+    if [[ -n "${TEMP_XRAY_PID}" ]]; then
+        kill "${TEMP_XRAY_PID}" 2>/dev/null || true
+        wait "${TEMP_XRAY_PID}" 2>/dev/null || true
+        TEMP_XRAY_PID=""
+    fi
+    if [[ -n "${TEMP_XRAY_CFG}" && -f "${TEMP_XRAY_CFG}" ]]; then
+        rm -f "${TEMP_XRAY_CFG}"
+        TEMP_XRAY_CFG=""
+    fi
+    CURL_PROXY_ARGS=()
+}
+trap cleanup_temp_proxy EXIT
+
 require_root() {
     if [[ $EUID -ne 0 ]]; then
-        echo -e "${RED}خطا: لطفاً اسکریپت را با دسترسی root اجرا کنید (sudo bash install.sh)${NC}"
+        echo -e "${RED}[ERROR] Please run as root: sudo bash install.sh${NC}"
         exit 1
     fi
 }
 
+find_local_xray() {
+    local xbin=""
+    for f in /usr/local/x-ui/bin/xray-linux-*; do
+        if [[ -x "$f" ]]; then
+            xbin="$f"
+            break
+        fi
+    done
+    if [[ -z "$xbin" ]] && command -v xray &>/dev/null; then
+        xbin=$(command -v xray)
+    fi
+    echo "$xbin"
+}
+
+# Starts a temporary local SOCKS5 proxy (127.0.0.1:18999) from a vmess://, vless://, or trojan:// link
+# so curl can download the binary from GitHub even when GitHub is blocked on the Iran server.
+start_temp_download_proxy() {
+    local link="$1"
+    CURL_PROXY_ARGS=()
+    [[ -z "$link" ]] && return 0
+
+    local lower="${link,,}"
+    if [[ "$lower" == socks5://* || "$lower" == socks5h://* || "$lower" == http://* || "$lower" == https://* ]]; then
+        CURL_PROXY_ARGS=(--proxy "$link")
+        return 0
+    fi
+
+    if [[ "$lower" != vmess://* && "$lower" != vless://* && "$lower" != trojan://* ]]; then
+        echo -e "${YELLOW}[WARN] Unknown proxy scheme; trying direct GitHub download...${NC}"
+        return 0
+    fi
+
+    local xray_bin
+    xray_bin=$(find_local_xray)
+    if [[ -z "$xray_bin" ]]; then
+        echo -e "${YELLOW}[WARN] Local xray binary not found for temporary GitHub proxy; trying direct download...${NC}"
+        return 0
+    fi
+    if ! command -v python3 &>/dev/null; then
+        echo -e "${YELLOW}[WARN] python3 not found for temporary GitHub proxy; trying direct download...${NC}"
+        return 0
+    fi
+
+    local port=18999
+    TEMP_XRAY_CFG=$(mktemp /tmp/iplimit-dl-xray.XXXXXX.json)
+
+    if ! python3 - "$link" "$port" "$TEMP_XRAY_CFG" <<'PYEOF'
+import sys, json, base64
+from urllib.parse import urlparse, parse_qs
+
+link, port, out_path = sys.argv[1].strip(), int(sys.argv[2]), sys.argv[3]
+low = link.lower()
+
+def b64dec(s):
+    s = s.split('#', 1)[0].strip().replace('-', '+').replace('_', '/')
+    s += '=' * ((4 - len(s) % 4) % 4)
+    return base64.b64decode(s).decode('utf-8', 'ignore')
+
+def make_stream(net, sec, sni, host, path, hdr_type, pbk='', sid='', fp='', spx='', insecure=False):
+    st = {"network": net or "tcp", "security": sec or "none"}
+    if net == "ws":
+        st["wsSettings"] = {"path": path or "/", "headers": {"Host": host} if host else {}}
+    elif net == "grpc":
+        st["grpcSettings"] = {"serviceName": path.lstrip('/') if path else ""}
+    elif net == "tcp" and hdr_type == "http":
+        st["tcpSettings"] = {"header": {"type": "http", "request": {"path": [path or "/"], "headers": {"Host": [host] if host else []}}}}
+    if sec == "tls":
+        st["tlsSettings"] = {"serverName": sni or host, "allowInsecure": bool(insecure)}
+    elif sec == "reality":
+        st["realitySettings"] = {"serverName": sni, "fingerprint": fp or "chrome", "publicKey": pbk, "shortId": sid, "spiderX": spx}
+    return st
+
+if low.startswith("vmess://"):
+    j = json.loads(b64dec(link[8:]))
+    sec = "tls" if str(j.get("tls", "")).lower() in ("tls", "1", "true") else "none"
+    stream = make_stream(
+        j.get("net", "tcp").lower(), sec, j.get("sni", ""), j.get("host", ""),
+        j.get("path", "/"), j.get("type", "none").lower(),
+        insecure=str(j.get("allowInsecure", "")).lower() in ("1", "true")
+    )
+    outbound = {
+        "protocol": "vmess",
+        "settings": {"vnext": [{"address": j["add"], "port": int(j["port"]), "users": [{"id": j["id"], "security": "auto"}]}]},
+        "streamSettings": stream
+    }
+elif low.startswith("vless://"):
+    u = urlparse(link)
+    q = {k: v[0] for k, v in parse_qs(u.query).items()}
+    stream = make_stream(
+        q.get("type", "tcp").lower(), q.get("security", "none").lower(),
+        q.get("sni", ""), q.get("host", ""), q.get("path", "/"), q.get("headerType", "none").lower(),
+        q.get("pbk", ""), q.get("sid", ""), q.get("fp", ""), q.get("spx", ""),
+        insecure=q.get("allowInsecure", "").lower() in ("1", "true")
+    )
+    outbound = {
+        "protocol": "vless",
+        "settings": {"vnext": [{"address": u.hostname, "port": int(u.port), "users": [{"id": u.username, "encryption": "none"}]}]},
+        "streamSettings": stream
+    }
+elif low.startswith("trojan://"):
+    u = urlparse(link)
+    q = {k: v[0] for k, v in parse_qs(u.query).items()}
+    stream = make_stream(
+        q.get("type", "tcp").lower(), q.get("security", "tls").lower(),
+        q.get("sni", ""), q.get("host", ""), q.get("path", "/"), q.get("headerType", "none").lower(),
+        q.get("pbk", ""), q.get("sid", ""), q.get("fp", ""), q.get("spx", ""),
+        insecure=q.get("allowInsecure", "").lower() in ("1", "true")
+    )
+    outbound = {
+        "protocol": "trojan",
+        "settings": {"servers": [{"address": u.hostname, "port": int(u.port), "password": u.username}]},
+        "streamSettings": stream
+    }
+else:
+    sys.exit(1)
+
+cfg = {
+    "log": {"loglevel": "none"},
+    "inbounds": [{"listen": "127.0.0.1", "port": port, "protocol": "socks", "settings": {"udp": False}}],
+    "outbounds": [outbound]
+}
+with open(out_path, "w") as f:
+    json.dump(cfg, f)
+PYEOF
+    then
+        echo -e "${YELLOW}[WARN] Could not parse proxy link for download; trying direct GitHub download...${NC}"
+        cleanup_temp_proxy
+        return 0
+    fi
+
+    echo -e "${CYAN}[*] Starting temporary proxy bridge for GitHub download...${NC}"
+    "$xray_bin" run -c "$TEMP_XRAY_CFG" >/dev/null 2>&1 &
+    TEMP_XRAY_PID=$!
+    sleep 1
+    if kill -0 "$TEMP_XRAY_PID" 2>/dev/null; then
+        CURL_PROXY_ARGS=(--proxy "socks5h://127.0.0.1:${port}")
+    else
+        echo -e "${YELLOW}[WARN] Temporary proxy failed to start; trying direct GitHub download...${NC}"
+        cleanup_temp_proxy
+    fi
+}
+
 install_firewall_deps() {
-    echo -e "${CYAN}[*] بررسی و نصب پیش‌نیازهای سبک کرنل (ipset, iptables, conntrack)...${NC}"
+    echo -e "${CYAN}[*] Checking kernel firewall dependencies (ipset, iptables, conntrack)...${NC}"
     if command -v apt-get &>/dev/null; then
-        apt-get update -qq
+        apt-get update -qq || true
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ipset iptables conntrack iproute2 curl
     elif command -v dnf &>/dev/null; then
         dnf install -y ipset iptables conntrack-tools iproute curl
@@ -42,7 +203,9 @@ install_firewall_deps() {
 }
 
 install_binary() {
+    local proxy_link="${1:-}"
     mkdir -p "$CFG_DIR"
+
     if [[ -f "./${BIN_NAME}" ]]; then
         cp -f "./${BIN_NAME}" "$BIN_DST"
     elif [[ -f "./dist/${BIN_NAME}" ]]; then
@@ -50,12 +213,14 @@ install_binary() {
     elif [[ -f "./iplimit-guard" ]]; then
         cp -f "./iplimit-guard" "$BIN_DST"
     else
-        echo -e "${CYAN}[*] در حال دانلود خودکار ${BIN_NAME} از گیتهاب (${GITHUB_REPO})...${NC}"
-        DL_URL_RAW="https://raw.githubusercontent.com/${GITHUB_REPO}/main/dist/${BIN_NAME}"
-        DL_URL_REL="https://github.com/${GITHUB_REPO}/releases/latest/download/${BIN_NAME}"
-        if ! curl -fL --connect-timeout 10 --max-time 120 "$DL_URL_REL" -o "$BIN_DST" 2>/dev/null; then
-            curl -fL --connect-timeout 10 --max-time 120 "$DL_URL_RAW" -o "$BIN_DST"
+        start_temp_download_proxy "$proxy_link"
+        echo -e "${CYAN}[*] Downloading ${BIN_NAME} from GitHub (${GITHUB_REPO})...${NC}"
+        local url_rel="https://github.com/${GITHUB_REPO}/releases/latest/download/${BIN_NAME}"
+        local url_raw="https://raw.githubusercontent.com/${GITHUB_REPO}/main/dist/${BIN_NAME}"
+        if ! curl -fL --connect-timeout 15 --max-time 180 "${CURL_PROXY_ARGS[@]}" "$url_rel" -o "$BIN_DST" 2>/dev/null; then
+            curl -fL --connect-timeout 15 --max-time 180 "${CURL_PROXY_ARGS[@]}" "$url_raw" -o "$BIN_DST"
         fi
+        cleanup_temp_proxy
     fi
     chmod +x "$BIN_DST"
 }
@@ -70,14 +235,14 @@ detect_xui_panel_port() {
 
 enable_xui_online_stats() {
     if [[ -f "/etc/x-ui/x-ui.db" ]]; then
-        echo -e "${CYAN}[*] بررسی و فعال‌سازی ردیابی آنلاین در حافظه رم (بدون نیاز به access.log)...${NC}"
+        echo -e "${CYAN}[*] Checking Xray RAM online-stats policy (keeps access.log = none)...${NC}"
         local out
         out=$("$BIN_DST" enable-online-stats -db "/etc/x-ui/x-ui.db" || true)
         echo "$out"
         if [[ "$out" == *"backup saved"* ]]; then
-            read -rp "آیا سرویس x-ui الان یک‌بار ریستارت شود تا تغییر اعمال گردد؟ [y/n پیش‌فرض y]: " DO_RESTART
-            DO_RESTART="${DO_RESTART:-y}"
-            if [[ "$DO_RESTART" == "y" || "$DO_RESTART" == "Y" ]]; then
+            read -rp "Restart x-ui now to apply the change? [Y/n]: " do_restart
+            do_restart="${do_restart:-Y}"
+            if [[ "$do_restart" == "y" || "$do_restart" == "Y" ]]; then
                 systemctl restart x-ui || x-ui restart || true
                 sleep 2
             fi
@@ -103,25 +268,41 @@ WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    systemctl enable iplimit-guard.service
+    systemctl enable iplimit-guard.service >/dev/null 2>&1
     systemctl restart iplimit-guard.service
     sleep 1
-    echo -e "${GREEN}[✓] سرویس iplimit-guard با موفقیت فعال و اجرا شد!${NC}"
+    echo -e "${GREEN}[OK] iplimit-guard service installed and running!${NC}"
 }
 
-# گزینه ۱: نصب تک‌سرور مستقیم روی سرور ایران اوت‌باندی (با لینک معمولی vmess / vless / trojan برای تلگرام!)
-install_iran_all_in_one() {
-    install_firewall_deps
-    install_binary
+sanitize_id() {
+    echo "$1" | tr '[:upper:] ' '[:lower:]-' | tr -cd 'a-z0-9_-'
+}
 
-    echo -e "\n${CYAN}=== نصب تک‌سرور / تستی روی سرور ایران اوت‌باندی (اتصال مستقیم ربات با vmess/vless/trojan) ===${NC}"
-    read -rp "نام نمایشی این پنل در ربات [پیش‌فرض: پنل تست ایران]: " PANEL_NAME
-    PANEL_NAME="${PANEL_NAME:-پنل تست ایران}"
-    read -rp "توکن ربات تلگرام (از @BotFather): " BOT_TOKEN
-    read -rp "آیدی عددی اکانت تلگرام ادمین (مثلاً 123456789): " ADMIN_ID
-    echo -e "${YELLOW}حالا یک لینک کانفیگ سالم (vmess:// یا vless:// یا trojan:// یا socks5://) بدهید تا ربات از ایران مستقیم به تلگرام وصل شود:${NC}"
-    read -rp "لینک کانفیگ (vmess:// / vless:// / trojan://): " BOT_PROXY
-    read -rp "مدت مسدودی پیش‌فرض به دقیقه [پیش‌فرض: 10]: " BAN_MIN
+# ======================== FLOW 1: OUTBOUND SERVER (OLD 3x-ui v2.x IN IRAN) ========================
+flow_install_outbound() {
+    echo ""
+    echo -e "${CYAN}--- Outbound Server Setup (Iran 3x-ui v2.x) ---${NC}"
+    echo -e "${YELLOW}Can this server connect to GitHub directly?${NC}"
+    echo -e "  - If YES: just press ${BOLD}Enter${NC}"
+    echo -e "  - If NO:  paste a config link (${CYAN}vmess://, vless://, trojan://, socks5://${NC}) for free internet (GitHub & Telegram)"
+    read -rp "Config link [Enter = direct GitHub]: " FREE_NET_LINK
+
+    install_firewall_deps
+    install_binary "$FREE_NET_LINK"
+
+    echo ""
+    echo -e "${CYAN}How should this Outbound panel report to Telegram?${NC}"
+    echo -e "  ${GREEN}1.${NC} Standalone Bot on this server (Great for single server / testing)"
+    echo -e "  ${GREEN}2.${NC} Connect to an existing Central Hub (Multi-Panel Foreign Bot)"
+    read -rp "Choose [1-2, default 1]: " OUT_MODE
+    OUT_MODE="${OUT_MODE:-1}"
+
+    read -rp "Panel Display Name (shown in Telegram) [Iran-Panel-1]: " PANEL_NAME
+    PANEL_NAME="${PANEL_NAME:-Iran-Panel-1}"
+    AGENT_ID=$(sanitize_id "$PANEL_NAME")
+    [[ -z "$AGENT_ID" ]] && AGENT_ID="iran-panel-1"
+
+    read -rp "Ban Duration in minutes [10]: " BAN_MIN
     BAN_MIN="${BAN_MIN:-10}"
 
     XUI_PORT=$(detect_xui_panel_port)
@@ -130,14 +311,22 @@ install_iran_all_in_one() {
         EXEMPT_BLOCK="${EXEMPT_BLOCK}"$'\n'"    - ${XUI_PORT}"
     fi
 
-    SECRET_TOKEN=$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 28)
-
     enable_xui_online_stats
 
-    cat > "$CFG_FILE" <<EOF
-agent_id: "iran-standalone"
+    if [[ "$OUT_MODE" == "1" ]]; then
+        read -rp "Telegram Bot Token (from @BotFather): " BOT_TOKEN
+        read -rp "Admin Numeric Telegram Chat ID: " ADMIN_ID
+        local bot_proxy="$FREE_NET_LINK"
+        if [[ -z "$bot_proxy" ]]; then
+            echo -e "${YELLOW}Telegram is filtered in Iran. Paste a config link (vmess:// / vless:// / trojan:// / socks5://) for Telegram:${NC}"
+            read -rp "Telegram proxy config link [Enter = direct]: " bot_proxy
+        fi
+        SECRET_TOKEN=$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 28)
+
+        cat > "$CFG_FILE" <<EOF
+agent_id: "${AGENT_ID}"
 agent_name: "${PANEL_NAME}"
-target_group: "iran-standalone"
+target_group: "${AGENT_ID}"
 
 roles:
   hub: true
@@ -150,7 +339,7 @@ hub:
   bot_token: "${BOT_TOKEN}"
   admin_chat_ids:
     - ${ADMIN_ID}
-  bot_proxy_url: '${BOT_PROXY}'
+  bot_proxy_url: '${bot_proxy}'
 
 panel:
   db_path: "/etc/x-ui/x-ui.db"
@@ -171,27 +360,68 @@ ${EXEMPT_BLOCK}
 
 state_file: "/etc/iplimit-guard/state.json"
 EOF
-    chmod 600 "$CFG_FILE"
+    else
+        read -rp "Foreign Hub URL (e.g. http://1.2.3.4:18080): " HUB_URL
+        read -rp "Hub Secret Token: " SECRET_TOKEN
 
+        cat > "$CFG_FILE" <<EOF
+agent_id: "${AGENT_ID}"
+agent_name: "${PANEL_NAME}"
+target_group: "${AGENT_ID}"
+
+roles:
+  hub: false
+  panel: true
+  enforcer: true
+
+hub_client:
+  hub_url: "${HUB_URL}"
+  secret_token: "${SECRET_TOKEN}"
+  proxy_url: '${FREE_NET_LINK}'
+
+panel:
+  db_path: "/etc/x-ui/x-ui.db"
+  xray_config_path: "/usr/local/x-ui/bin/config.json"
+  scan_interval_sec: 5
+  active_window_sec: 50
+  slot_hold_sec: 75
+  default_limit_ip: 0
+  ban_minutes: ${BAN_MIN}
+  selection_strategy: "ban_newest"
+
+enforcer:
+  ipset_v4_name: "iplimit_v4"
+  ipset_v6_name: "iplimit_v6"
+  exempt_ports:
+${EXEMPT_BLOCK}
+  kill_sockets: true
+
+state_file: "/etc/iplimit-guard/state.json"
+EOF
+    fi
+
+    chmod 600 "$CFG_FILE"
     setup_systemd
-    echo -e "\n${CYAN}[*] در حال تست اتصال به دیتابیس، Xray و ربات تلگرام از طریق لینک کانفیگ شما...${NC}"
+    echo ""
     "$BIN_DST" check -config "$CFG_FILE" || true
 }
 
-# گزینه ۲: نصب هاب مرکزی چندپنله روی سرور خارج
-install_kharej_hub() {
-    install_binary
-    echo -e "\n${CYAN}=== نصب هاب مرکزی چندپنله روی سرور خارج (ربات تلگرام + پنل مادر خارج v3.7.0) ===${NC}"
-    read -rp "نام نمایشی این پنل در ربات [پیش‌فرض: پنل مادر خارج]: " PANEL_NAME
-    PANEL_NAME="${PANEL_NAME:-پنل مادر خارج}"
+# ======================== FLOW 2A: NEW VERSION - FOREIGN MASTER PANEL (3x-ui v3.x) ========================
+flow_install_foreign_master() {
+    echo ""
+    echo -e "${CYAN}--- Foreign Master Panel Setup (Central Hub + Telegram Bot + 3x-ui v3.x) ---${NC}"
+    install_binary ""
 
-    read -rp "توکن ربات تلگرام (از @BotFather): " BOT_TOKEN
-    read -rp "آیدی عددی اکانت تلگرام ادمین (مثلاً 123456789): " ADMIN_ID
-    read -rp "پورت ارتباطی هاب برای اتصال سرورهای ایران [پیش‌فرض: 18080]: " HUB_PORT
+    read -rp "Panel Display Name [Foreign-Master]: " PANEL_NAME
+    PANEL_NAME="${PANEL_NAME:-Foreign-Master}"
+    read -rp "Telegram Bot Token (from @BotFather): " BOT_TOKEN
+    read -rp "Admin Numeric Telegram Chat ID: " ADMIN_ID
+    read -rp "Hub API Listen Port [18080]: " HUB_PORT
     HUB_PORT="${HUB_PORT:-18080}"
-
-    read -rp "آیا روی همین سرور خارج پنل سنایی نصب است؟ [y/n پیش‌فرض y]: " HAS_PANEL
-    HAS_PANEL="${HAS_PANEL:-y}"
+    read -rp "Ban Duration in minutes [10]: " BAN_MIN
+    BAN_MIN="${BAN_MIN:-10}"
+    read -rp "Is 3x-ui installed on this Foreign server? [Y/n]: " HAS_PANEL
+    HAS_PANEL="${HAS_PANEL:-Y}"
     ROLE_PANEL="true"
     if [[ "$HAS_PANEL" == "n" || "$HAS_PANEL" == "N" ]]; then
         ROLE_PANEL="false"
@@ -223,7 +453,7 @@ panel:
   active_window_sec: 50
   slot_hold_sec: 75
   default_limit_ip: 0
-  ban_minutes: 10
+  ban_minutes: ${BAN_MIN}
   selection_strategy: "ban_newest"
 
 state_file: "/etc/iplimit-guard/state.json"
@@ -235,97 +465,38 @@ EOF
     fi
 
     setup_systemd
+    echo ""
     "$BIN_DST" check -config "$CFG_FILE" || true
 
     SERVER_IP=$(curl -4 -s --max-time 4 https://api.ipify.org || hostname -I | awk '{print $1}')
-    echo -e "\n${GREEN}============================================================${NC}"
-    echo -e "${GREEN}✅ نصب هاب مرکزی با موفقیت کامل شد!${NC}"
-    echo -e "${YELLOW}اطلاعات زیر را هنگام نصب روی سرورهای ایران وارد کنید:${NC}"
-    echo -e "🔗 آدرس هاب (Hub URL):  ${CYAN}http://${SERVER_IP}:${HUB_PORT}${NC}"
-    echo -e "🔑 توکن امنیتی (Secret): ${CYAN}${SECRET_TOKEN}${NC}"
+    echo ""
+    echo -e "${GREEN}============================================================${NC}"
+    echo -e "${GREEN}  Foreign Master Hub Installed Successfully!${NC}"
+    echo -e "${YELLOW}  Save these credentials to connect your Iran nodes/panels:${NC}"
+    echo -e "  Hub URL:      ${CYAN}http://${SERVER_IP}:${HUB_PORT}${NC}"
+    echo -e "  Secret Token: ${CYAN}${SECRET_TOKEN}${NC}"
     echo -e "${GREEN}============================================================${NC}"
 }
 
-# گزینه ۳: اتصال پنل مستقل ایران به هاب مرکزی سرور خارج
-install_iran_standalone_panel() {
+# ======================== FLOW 2B: NEW VERSION - IRAN TUNNEL NODE ========================
+flow_install_iran_node() {
+    echo ""
+    echo -e "${CYAN}--- Iran Tunnel Node Setup (Enforcer for Foreign Master Panel) ---${NC}"
+    echo -e "${YELLOW}Can this Iran node reach GitHub directly?${NC}"
+    read -rp "Press Enter if YES, or paste a config link (vmess/vless/trojan/socks5): " FREE_NET_LINK
+
     install_firewall_deps
-    install_binary
+    install_binary "$FREE_NET_LINK"
 
-    echo -e "\n${CYAN}=== اتصال پنل مستقل ایران (v2.8.11 / v2.9.2) به هاب مرکزی سرور خارج ===${NC}"
-    read -rp "شناسه انگلیسی یکتا برای این پنل (مثلاً iran-1 یا iran-2): " AGENT_ID
-    AGENT_ID="${AGENT_ID:-iran-1}"
-    read -rp "نام فارسی پنل در ربات تلگرام (مثلاً پنل ایران ۱): " AGENT_NAME
-    AGENT_NAME="${AGENT_NAME:-پنل ایران ۱}"
-    read -rp "آدرس هاب سرور خارج (مثلاً http://1.2.3.4:18080): " HUB_URL
-    read -rp "توکن امنیتی هاب (Secret Token): " SECRET_TOKEN
-    echo -e "${YELLOW}(اختیاری: اگر مستقیم به آی‌پی هاب وصل می‌شود خالی بگذارید؛ وگرنه هر لینک vmess:// یا vless:// یا trojan:// بدهید کار می‌کند!)${NC}"
-    read -rp "لینک کانفیگ عبوری اختیاری [پیش‌فرض: خالی = مستقیم]: " PROXY_URL
-    read -rp "مدت مسدودی پیش‌فرض به دقیقه [پیش‌فرض: 10]: " BAN_MIN
-    BAN_MIN="${BAN_MIN:-10}"
+    read -rp "Node Display Name (e.g. Iran-v1, Iran-v2) [Iran-Node-1]: " NODE_NAME
+    NODE_NAME="${NODE_NAME:-Iran-Node-1}"
+    AGENT_ID=$(sanitize_id "$NODE_NAME")
+    [[ -z "$AGENT_ID" ]] && AGENT_ID="iran-node-1"
 
-    XUI_PORT=$(detect_xui_panel_port)
-    EXEMPT_BLOCK="    - 22"
-    if [[ -n "$XUI_PORT" ]]; then
-        EXEMPT_BLOCK="${EXEMPT_BLOCK}"$'\n'"    - ${XUI_PORT}"
-    fi
-
-    enable_xui_online_stats
-
-    cat > "$CFG_FILE" <<EOF
-agent_id: "${AGENT_ID}"
-agent_name: "${AGENT_NAME}"
-target_group: "${AGENT_ID}"
-
-roles:
-  hub: false
-  panel: true
-  enforcer: true
-
-hub_client:
-  hub_url: "${HUB_URL}"
-  secret_token: "${SECRET_TOKEN}"
-  proxy_url: '${PROXY_URL}'
-
-panel:
-  db_path: "/etc/x-ui/x-ui.db"
-  xray_config_path: "/usr/local/x-ui/bin/config.json"
-  scan_interval_sec: 5
-  active_window_sec: 50
-  slot_hold_sec: 75
-  default_limit_ip: 0
-  ban_minutes: ${BAN_MIN}
-  selection_strategy: "ban_newest"
-
-enforcer:
-  ipset_v4_name: "iplimit_v4"
-  ipset_v6_name: "iplimit_v6"
-  exempt_ports:
-${EXEMPT_BLOCK}
-  kill_sockets: true
-
-state_file: "/etc/iplimit-guard/state.json"
-EOF
-    chmod 600 "$CFG_FILE"
-
-    setup_systemd
-    "$BIN_DST" check -config "$CFG_FILE" || true
-}
-
-# گزینه ۴: اتصال سرور تانل ایران بدون پنل (v1 / v2) به هاب مرکزی سرور خارج
-install_iran_tunnel_enforcer() {
-    install_firewall_deps
-    install_binary
-
-    echo -e "\n${CYAN}=== نصب روی سرور تانل ایران بدون پنل (متصل به پنل مادر خارج v3.7.0) ===${NC}"
-    read -rp "شناسه انگلیسی یکتا برای این سرور تانل (مثلاً tun-v1 یا tun-v2): " AGENT_ID
-    AGENT_ID="${AGENT_ID:-tun-v1}"
-    read -rp "نام نمایشی در ربات تلگرام (مثلاً تانل ایران v1): " AGENT_NAME
-    AGENT_NAME="${AGENT_NAME:-تانل ایران v1}"
-    read -rp "آدرس هاب سرور خارج (مثلاً http://1.2.3.4:18080): " HUB_URL
-    read -rp "توکن امنیتی هاب (Secret Token): " SECRET_TOKEN
-    read -rp "لینک کانفیگ اختیاری vmess/vless [پیش‌فرض: خالی = اتصال مستقیم به سرور خارج]: " PROXY_URL
-    read -rp "پورت اختصاصی تانل بین ایران و خارج (برای معافیت کامل، اگر دارد وارد کنید وگرنه Enter بزنید): " TUN_PORT
-    read -rp "آی‌پی سرور خارج تانل (اختیاری - آی‌پی هاب خودکار در لیست سفید است): " EXTRA_IP
+    read -rp "Foreign Hub URL (e.g. http://1.2.3.4:18080): " HUB_URL
+    read -rp "Hub Secret Token: " SECRET_TOKEN
+    read -rp "Tunnel port to exempt [Enter to skip]: " TUN_PORT
+    read -rp "Extra Foreign Server IP to whitelist [Enter to skip]: " EXTRA_IP
 
     EXEMPT_BLOCK="    - 22"
     if [[ -n "$TUN_PORT" && "$TUN_PORT" =~ ^[0-9]+$ ]]; then
@@ -339,7 +510,7 @@ install_iran_tunnel_enforcer() {
 
     cat > "$CFG_FILE" <<EOF
 agent_id: "${AGENT_ID}"
-agent_name: "${AGENT_NAME}"
+agent_name: "${NODE_NAME}"
 target_group: "kharej-cluster"
 
 roles:
@@ -350,7 +521,7 @@ roles:
 hub_client:
   hub_url: "${HUB_URL}"
   secret_token: "${SECRET_TOKEN}"
-  proxy_url: '${PROXY_URL}'
+  proxy_url: '${FREE_NET_LINK}'
 
 enforcer:
   ipset_v4_name: "iplimit_v4"
@@ -365,11 +536,51 @@ EOF
     chmod 600 "$CFG_FILE"
 
     setup_systemd
+    echo ""
     "$BIN_DST" check -config "$CFG_FILE" || true
 }
 
+# ======================== SUBMENUS ========================
+menu_install() {
+    echo ""
+    echo -e "${GREEN}==========================================${NC}"
+    echo -e "${BOLD}         Select Panel Architecture${NC}"
+    echo -e "${GREEN}==========================================${NC}"
+    echo -e "  ${CYAN}1.${NC} Outbound (Iran 3x-ui v2.x)"
+    echo -e "  ${CYAN}2.${NC} New Version (3x-ui v3.x Master / Iran Node)"
+    echo -e "  ${CYAN}0.${NC} Back"
+    echo -e "${GREEN}==========================================${NC}"
+    read -rp "Choose [0-2]: " sub_choice
+
+    case "$sub_choice" in
+        1) flow_install_outbound ;;
+        2) menu_new_version ;;
+        0) menu_main ;;
+        *) echo -e "${RED}Invalid option.${NC}"; menu_install ;;
+    esac
+}
+
+menu_new_version() {
+    echo ""
+    echo -e "${GREEN}==========================================${NC}"
+    echo -e "${BOLD}        Select Server Role (v3.x)${NC}"
+    echo -e "${GREEN}==========================================${NC}"
+    echo -e "  ${CYAN}1.${NC} Foreign Master Panel (Hub + Telegram Bot)"
+    echo -e "  ${CYAN}2.${NC} Iran Node (Tunnel Enforcer)"
+    echo -e "  ${CYAN}0.${NC} Back"
+    echo -e "${GREEN}==========================================${NC}"
+    read -rp "Choose [0-2]: " role_choice
+
+    case "$role_choice" in
+        1) flow_install_foreign_master ;;
+        2) flow_install_iran_node ;;
+        0) menu_install ;;
+        *) echo -e "${RED}Invalid option.${NC}"; menu_new_version ;;
+    esac
+}
+
 uninstall_all() {
-    echo -e "${YELLOW}[*] در حال توقف سرویس، پاکسازی فایروال و حذف کامل فایل‌ها...${NC}"
+    echo -e "${YELLOW}[*] Stopping service, cleaning firewall rules, and removing all files...${NC}"
     systemctl stop iplimit-guard.service 2>/dev/null || true
     systemctl disable iplimit-guard.service 2>/dev/null || true
     rm -f "$SERVICE_FILE"
@@ -394,7 +605,26 @@ uninstall_all() {
 
     rm -f "$BIN_DST"
     rm -rf "$CFG_DIR"
-    echo -e "${GREEN}[✓] برنامه، تنظیمات، سرویس و قوانین فایروال به‌طور ۱۰۰٪ پاکسازی و آن‌اینستال شدند!${NC}"
+    echo -e "${GREEN}[OK] IPLimit-Guard completely uninstalled and firewall restored.${NC}"
+}
+
+menu_main() {
+    echo ""
+    echo -e "${GREEN}==========================================${NC}"
+    echo -e "${BOLD}         IPLimit-Guard Installer${NC}"
+    echo -e "${GREEN}==========================================${NC}"
+    echo -e "  ${CYAN}1.${NC} Install"
+    echo -e "  ${CYAN}2.${NC} Uninstall"
+    echo -e "  ${CYAN}3.${NC} Exit"
+    echo -e "${GREEN}==========================================${NC}"
+    read -rp "Choose [1-3]: " main_choice
+
+    case "$main_choice" in
+        1) menu_install ;;
+        2) uninstall_all ;;
+        3) exit 0 ;;
+        *) echo -e "${RED}Invalid option.${NC}"; menu_main ;;
+    esac
 }
 
 require_root
@@ -404,28 +634,4 @@ if [[ "${1:-}" == "uninstall" || "${1:-}" == "remove" ]]; then
     exit 0
 fi
 
-echo -e "${GREEN}╔════════════════════════════════════════════════════════════════════╗${NC}"
-echo -e "${GREEN}║       نصب و مدیریت IPLimit-Guard (مخصوص پنل‌های سنایی و تانل)     ║${NC}"
-echo -e "${GREEN}╠════════════════════════════════════════════════════════════════════╣${NC}"
-echo -e "║  ${CYAN}1.${NC} نصب تک‌سرور روی ایران اوت‌باندی (با لینک vmess/vless/trojan)  ║"
-echo -e "║  ${CYAN}2.${NC} نصب هاب مرکزی چندپنله روی سرور خارج (+ پنل مادر v3.7.0)       ║"
-echo -e "║  ${CYAN}3.${NC} اتصال پنل مستقل ایران (v2.8 / v2.9) به هاب سرور خارج          ║"
-echo -e "║  ${CYAN}4.${NC} اتصال سرور تانل ایران بدون پنل (v1 / v2) به هاب سرور خارج     ║"
-echo -e "║  ${CYAN}5.${NC} تست سلامت اتصال به Xray و تلگرام (iplimit-guard check)        ║"
-echo -e "║  ${CYAN}6.${NC} مشاهده لاگ زنده (journalctl)                                  ║"
-echo -e "║  ${CYAN}7.${NC} آن‌اینستال کامل (حذف ۱۰۰٪ سرویس، فایروال و فایل‌ها)           ║"
-echo -e "║  ${CYAN}0.${NC} خروج                                                          ║"
-echo -e "${GREEN}╚════════════════════════════════════════════════════════════════════╝${NC}"
-read -rp "گزینه مورد نظر را وارد کنید [0-7]: " CHOICE
-
-case "$CHOICE" in
-    1) install_iran_all_in_one ;;
-    2) install_kharej_hub ;;
-    3) install_iran_standalone_panel ;;
-    4) install_iran_tunnel_enforcer ;;
-    5) "$BIN_DST" check -config "$CFG_FILE" ;;
-    6) journalctl -u iplimit-guard -f -n 50 ;;
-    7) uninstall_all ;;
-    0) exit 0 ;;
-    *) echo -e "${RED}گزینه نامعتبر است.${NC}" ;;
-esac
+menu_main
