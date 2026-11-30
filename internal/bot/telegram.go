@@ -60,6 +60,38 @@ func (b *Bot) SetLocalUnbanHook(fn func(ips []string, all bool)) {
 	b.onUnban = fn
 }
 
+// CheckConnection verifies that the Bot can reach api.telegram.org (including over a vmess:// or vless:// link)
+// and returns the bot's @username.
+func (b *Bot) CheckConnection(ctx context.Context) (string, error) {
+	if b.token == "" {
+		return "", fmt.Errorf("bot_token is empty")
+	}
+	u := fmt.Sprintf("https://api.telegram.org/bot%s/getMe", b.token)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := b.httpSend.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return "", fmt.Errorf("telegram getMe HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var parsed struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			Username string `json:"username"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return "", err
+	}
+	return "@" + parsed.Result.Username, nil
+}
+
 type tgUpdateResponse struct {
 	OK     bool       `json:"ok"`
 	Result []tgUpdate `json:"result"`

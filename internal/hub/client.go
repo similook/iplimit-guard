@@ -17,9 +17,12 @@ import (
 	"golang.org/x/net/proxy"
 
 	"iplimit-guard/internal/models"
+	xrayproxy "iplimit-guard/internal/proxy"
 )
 
-// BuildHTTPClient constructs an *http.Client with optional HTTP/HTTPS or SOCKS5 proxy support.
+// BuildHTTPClient constructs an *http.Client supporting direct connections,
+// standard `vmess://...` & `vless://...` share links (pure-Go native dialer, zero external ports!),
+// as well as `socks5://...` and `http://...` proxies.
 func BuildHTTPClient(proxyURL string, timeout time.Duration) (*http.Client, error) {
 	tr := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -29,12 +32,27 @@ func BuildHTTPClient(proxyURL string, timeout time.Duration) (*http.Client, erro
 		}).DialContext,
 		MaxIdleConns:          32,
 		IdleConnTimeout:       60 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
+		TLSHandshakeTimeout:   12 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 
-	if strings.TrimSpace(proxyURL) != "" {
-		u, err := url.Parse(strings.TrimSpace(proxyURL))
+	rawProxy := strings.TrimSpace(proxyURL)
+	if rawProxy != "" {
+		lower := strings.ToLower(rawProxy)
+		if strings.HasPrefix(lower, "vmess://") || strings.HasPrefix(lower, "vless://") || strings.HasPrefix(lower, "trojan://") {
+			link, err := xrayproxy.ParseShareLink(rawProxy)
+			if err != nil {
+				return nil, fmt.Errorf("invalid vmess/vless link: %w", err)
+			}
+			tr.DialContext = link.DialContext
+			tr.Proxy = nil
+			return &http.Client{
+				Transport: tr,
+				Timeout:   timeout,
+			}, nil
+		}
+
+		u, err := url.Parse(rawProxy)
 		if err != nil {
 			return nil, fmt.Errorf("invalid proxy url %q: %w", proxyURL, err)
 		}

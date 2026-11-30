@@ -7,8 +7,7 @@ RED='\033[0;31m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
-# در صورت آپلود در گیتهاب، آدرس مخزن شما به صورت خودکار برای دانلود تک‌خطی استفاده می‌شود
-GITHUB_REPO="${GITHUB_REPO:-}"
+GITHUB_REPO="${GITHUB_REPO:-similook/iplimit-guard}"
 
 ARCH=$(uname -m)
 BIN_NAME="iplimit-guard-linux-amd64"
@@ -50,17 +49,13 @@ install_binary() {
         cp -f "./dist/${BIN_NAME}" "$BIN_DST"
     elif [[ -f "./iplimit-guard" ]]; then
         cp -f "./iplimit-guard" "$BIN_DST"
-    elif [[ -n "$GITHUB_REPO" ]]; then
-        echo -e "${CYAN}[*] در حال دانلود خودکار ${BIN_NAME} از گیتهاب (${GITHUB_REPO})...${NC}"
-        DL_URL_REL="https://github.com/${GITHUB_REPO}/releases/latest/download/${BIN_NAME}"
-        DL_URL_RAW="https://raw.githubusercontent.com/${GITHUB_REPO}/main/dist/${BIN_NAME}"
-        if ! curl -fL --max-time 60 "$DL_URL_REL" -o "$BIN_DST" 2>/dev/null; then
-            curl -fL --max-time 60 "$DL_URL_RAW" -o "$BIN_DST"
-        fi
     else
-        echo -e "${RED}خطا: فایل باینری (${BIN_NAME}) در پوشه فعلی پیدا نشد!${NC}"
-        echo -e "${YELLOW}لطفاً فایل باینری لینوکس را کنار install.sh آپلود کنید یا متغیر GITHUB_REPO را تنظیم نمایید.${NC}"
-        exit 1
+        echo -e "${CYAN}[*] در حال دانلود خودکار ${BIN_NAME} از گیتهاب (${GITHUB_REPO})...${NC}"
+        DL_URL_RAW="https://raw.githubusercontent.com/${GITHUB_REPO}/main/dist/${BIN_NAME}"
+        DL_URL_REL="https://github.com/${GITHUB_REPO}/releases/latest/download/${BIN_NAME}"
+        if ! curl -fL --connect-timeout 10 --max-time 120 "$DL_URL_REL" -o "$BIN_DST" 2>/dev/null; then
+            curl -fL --connect-timeout 10 --max-time 120 "$DL_URL_RAW" -o "$BIN_DST"
+        fi
     fi
     chmod +x "$BIN_DST"
 }
@@ -71,6 +66,23 @@ detect_xui_panel_port() {
         p=$(/usr/local/x-ui/x-ui setting -show true 2>/dev/null | grep -Eo 'port:[[:space:]]*[0-9]+' | awk '{print $2}' | head -n1 || true)
     fi
     echo "$p"
+}
+
+enable_xui_online_stats() {
+    if [[ -f "/etc/x-ui/x-ui.db" ]]; then
+        echo -e "${CYAN}[*] بررسی و فعال‌سازی ردیابی آنلاین در حافظه رم (بدون نیاز به access.log)...${NC}"
+        local out
+        out=$("$BIN_DST" enable-online-stats -db "/etc/x-ui/x-ui.db" || true)
+        echo "$out"
+        if [[ "$out" == *"backup saved"* ]]; then
+            read -rp "آیا سرویس x-ui الان یک‌بار ریستارت شود تا تغییر اعمال گردد؟ [y/n پیش‌فرض y]: " DO_RESTART
+            DO_RESTART="${DO_RESTART:-y}"
+            if [[ "$DO_RESTART" == "y" || "$DO_RESTART" == "Y" ]]; then
+                systemctl restart x-ui || x-ui restart || true
+                sleep 2
+            fi
+        fi
+    fi
 }
 
 setup_systemd() {
@@ -97,9 +109,79 @@ EOF
     echo -e "${GREEN}[✓] سرویس iplimit-guard با موفقیت فعال و اجرا شد!${NC}"
 }
 
+# گزینه ۱: نصب تک‌سرور مستقیم روی سرور ایران اوت‌باندی (با لینک معمولی vmess / vless / trojan برای تلگرام!)
+install_iran_all_in_one() {
+    install_firewall_deps
+    install_binary
+
+    echo -e "\n${CYAN}=== نصب تک‌سرور / تستی روی سرور ایران اوت‌باندی (اتصال مستقیم ربات با vmess/vless/trojan) ===${NC}"
+    read -rp "نام نمایشی این پنل در ربات [پیش‌فرض: پنل تست ایران]: " PANEL_NAME
+    PANEL_NAME="${PANEL_NAME:-پنل تست ایران}"
+    read -rp "توکن ربات تلگرام (از @BotFather): " BOT_TOKEN
+    read -rp "آیدی عددی اکانت تلگرام ادمین (مثلاً 123456789): " ADMIN_ID
+    echo -e "${YELLOW}حالا یک لینک کانفیگ سالم (vmess:// یا vless:// یا trojan:// یا socks5://) بدهید تا ربات از ایران مستقیم به تلگرام وصل شود:${NC}"
+    read -rp "لینک کانفیگ (vmess:// / vless:// / trojan://): " BOT_PROXY
+    read -rp "مدت مسدودی پیش‌فرض به دقیقه [پیش‌فرض: 10]: " BAN_MIN
+    BAN_MIN="${BAN_MIN:-10}"
+
+    XUI_PORT=$(detect_xui_panel_port)
+    EXEMPT_BLOCK="    - 22"
+    if [[ -n "$XUI_PORT" ]]; then
+        EXEMPT_BLOCK="${EXEMPT_BLOCK}"$'\n'"    - ${XUI_PORT}"
+    fi
+
+    SECRET_TOKEN=$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 28)
+
+    enable_xui_online_stats
+
+    cat > "$CFG_FILE" <<EOF
+agent_id: "iran-standalone"
+agent_name: "${PANEL_NAME}"
+target_group: "iran-standalone"
+
+roles:
+  hub: true
+  panel: true
+  enforcer: true
+
+hub:
+  listen_addr: "127.0.0.1:18080"
+  secret_token: "${SECRET_TOKEN}"
+  bot_token: "${BOT_TOKEN}"
+  admin_chat_ids:
+    - ${ADMIN_ID}
+  bot_proxy_url: '${BOT_PROXY}'
+
+panel:
+  db_path: "/etc/x-ui/x-ui.db"
+  xray_config_path: "/usr/local/x-ui/bin/config.json"
+  scan_interval_sec: 5
+  active_window_sec: 50
+  slot_hold_sec: 75
+  default_limit_ip: 0
+  ban_minutes: ${BAN_MIN}
+  selection_strategy: "ban_newest"
+
+enforcer:
+  ipset_v4_name: "iplimit_v4"
+  ipset_v6_name: "iplimit_v6"
+  exempt_ports:
+${EXEMPT_BLOCK}
+  kill_sockets: true
+
+state_file: "/etc/iplimit-guard/state.json"
+EOF
+    chmod 600 "$CFG_FILE"
+
+    setup_systemd
+    echo -e "\n${CYAN}[*] در حال تست اتصال به دیتابیس، Xray و ربات تلگرام از طریق لینک کانفیگ شما...${NC}"
+    "$BIN_DST" check -config "$CFG_FILE" || true
+}
+
+# گزینه ۲: نصب هاب مرکزی چندپنله روی سرور خارج
 install_kharej_hub() {
     install_binary
-    echo -e "\n${CYAN}=== نصب هاب مرکزی ربات تلگرام + مانیتور پنل مادر خارج (v3.7.0) ===${NC}"
+    echo -e "\n${CYAN}=== نصب هاب مرکزی چندپنله روی سرور خارج (ربات تلگرام + پنل مادر خارج v3.7.0) ===${NC}"
     read -rp "نام نمایشی این پنل در ربات [پیش‌فرض: پنل مادر خارج]: " PANEL_NAME
     PANEL_NAME="${PANEL_NAME:-پنل مادر خارج}"
 
@@ -164,19 +246,20 @@ EOF
     echo -e "${GREEN}============================================================${NC}"
 }
 
+# گزینه ۳: اتصال پنل مستقل ایران به هاب مرکزی سرور خارج
 install_iran_standalone_panel() {
     install_firewall_deps
     install_binary
 
-    echo -e "\n${CYAN}=== نصب روی پنل مستقل ایران (سنایی v2.8.11 / v2.9.2 با اوت‌باند تانل) ===${NC}"
+    echo -e "\n${CYAN}=== اتصال پنل مستقل ایران (v2.8.11 / v2.9.2) به هاب مرکزی سرور خارج ===${NC}"
     read -rp "شناسه انگلیسی یکتا برای این پنل (مثلاً iran-1 یا iran-2): " AGENT_ID
     AGENT_ID="${AGENT_ID:-iran-1}"
     read -rp "نام فارسی پنل در ربات تلگرام (مثلاً پنل ایران ۱): " AGENT_NAME
     AGENT_NAME="${AGENT_NAME:-پنل ایران ۱}"
     read -rp "آدرس هاب سرور خارج (مثلاً http://1.2.3.4:18080): " HUB_URL
     read -rp "توکن امنیتی هاب (Secret Token): " SECRET_TOKEN
-    echo -e "${YELLOW}(نکته: چون ارتباط مستقیم با آی‌پی سرور خارج شماست، نیازی به پروکسی نیست و Enter بزنید؛ فقط اگر سرور ایران دسترسی مستقیم نداشت مثلاً socks5://127.0.0.1:10808 وارد کنید)${NC}"
-    read -rp "پروکسی خروجی اختیاری [پیش‌فرض: خالی = مستقیم]: " PROXY_URL
+    echo -e "${YELLOW}(اختیاری: اگر مستقیم به آی‌پی هاب وصل می‌شود خالی بگذارید؛ وگرنه هر لینک vmess:// یا vless:// یا trojan:// بدهید کار می‌کند!)${NC}"
+    read -rp "لینک کانفیگ عبوری اختیاری [پیش‌فرض: خالی = مستقیم]: " PROXY_URL
     read -rp "مدت مسدودی پیش‌فرض به دقیقه [پیش‌فرض: 10]: " BAN_MIN
     BAN_MIN="${BAN_MIN:-10}"
 
@@ -186,15 +269,7 @@ install_iran_standalone_panel() {
         EXEMPT_BLOCK="${EXEMPT_BLOCK}"$'\n'"    - ${XUI_PORT}"
     fi
 
-    echo -e "${CYAN}[*] فعال‌سازی ردیابی آنلاین در حافظه رم (بدون نیاز به access.log)...${NC}"
-    if "$BIN_DST" enable-online-stats -db "/etc/x-ui/x-ui.db"; then
-        read -rp "آیا سرویس x-ui الان یک‌بار ریستارت شود تا تغییر اعمال گردد؟ [y/n پیش‌فرض y]: " DO_RESTART
-        DO_RESTART="${DO_RESTART:-y}"
-        if [[ "$DO_RESTART" == "y" || "$DO_RESTART" == "Y" ]]; then
-            systemctl restart x-ui || x-ui restart || true
-            sleep 2
-        fi
-    fi
+    enable_xui_online_stats
 
     cat > "$CFG_FILE" <<EOF
 agent_id: "${AGENT_ID}"
@@ -209,7 +284,7 @@ roles:
 hub_client:
   hub_url: "${HUB_URL}"
   secret_token: "${SECRET_TOKEN}"
-  proxy_url: "${PROXY_URL}"
+  proxy_url: '${PROXY_URL}'
 
 panel:
   db_path: "/etc/x-ui/x-ui.db"
@@ -236,6 +311,7 @@ EOF
     "$BIN_DST" check -config "$CFG_FILE" || true
 }
 
+# گزینه ۴: اتصال سرور تانل ایران بدون پنل (v1 / v2) به هاب مرکزی سرور خارج
 install_iran_tunnel_enforcer() {
     install_firewall_deps
     install_binary
@@ -247,7 +323,7 @@ install_iran_tunnel_enforcer() {
     AGENT_NAME="${AGENT_NAME:-تانل ایران v1}"
     read -rp "آدرس هاب سرور خارج (مثلاً http://1.2.3.4:18080): " HUB_URL
     read -rp "توکن امنیتی هاب (Secret Token): " SECRET_TOKEN
-    read -rp "پروکسی خروجی اختیاری [پیش‌فرض: خالی = اتصال مستقیم به سرور خارج]: " PROXY_URL
+    read -rp "لینک کانفیگ اختیاری vmess/vless [پیش‌فرض: خالی = اتصال مستقیم به سرور خارج]: " PROXY_URL
     read -rp "پورت اختصاصی تانل بین ایران و خارج (برای معافیت کامل، اگر دارد وارد کنید وگرنه Enter بزنید): " TUN_PORT
     read -rp "آی‌پی سرور خارج تانل (اختیاری - آی‌پی هاب خودکار در لیست سفید است): " EXTRA_IP
 
@@ -274,7 +350,7 @@ roles:
 hub_client:
   hub_url: "${HUB_URL}"
   secret_token: "${SECRET_TOKEN}"
-  proxy_url: "${PROXY_URL}"
+  proxy_url: '${PROXY_URL}'
 
 enforcer:
   ipset_v4_name: "iplimit_v4"
@@ -328,26 +404,28 @@ if [[ "${1:-}" == "uninstall" || "${1:-}" == "remove" ]]; then
     exit 0
 fi
 
-echo -e "${GREEN}╔══════════════════════════════════════════════════════════════╗${NC}"
-echo -e "${GREEN}║     نصب و مدیریت IPLimit-Guard (مخصوص پنل‌های سنایی و تانل)   ║${NC}"
-echo -e "${GREEN}╠══════════════════════════════════════════════════════════════╣${NC}"
-echo -e "║  ${CYAN}1.${NC} نصب روی سرور خارج (هاب ربات تلگرام + پنل مادر v3.7.0)    ║"
-echo -e "║  ${CYAN}2.${NC} نصب روی پنل مستقل ایران (سنایی v2.8.11 / v2.9.2)         ║"
-echo -e "║  ${CYAN}3.${NC} نصب روی سرور تانل ایران بدون پنل (سرورهای v1 / v2)       ║"
-echo -e "║  ${CYAN}4.${NC} بررسی سلامت اتصال و آمار (iplimit-guard check)           ║"
-echo -e "║  ${CYAN}5.${NC} مشاهده لاگ زنده (journalctl)                             ║"
-echo -e "║  ${CYAN}6.${NC} آن‌اینستال کامل (حذف سرویس، قوانین فایروال و تنظیمات)     ║"
-echo -e "║  ${CYAN}0.${NC} خروج                                                     ║"
-echo -e "${GREEN}╚══════════════════════════════════════════════════════════════╝${NC}"
-read -rp "گزینه مورد نظر را وارد کنید [0-6]: " CHOICE
+echo -e "${GREEN}╔════════════════════════════════════════════════════════════════════╗${NC}"
+echo -e "${GREEN}║       نصب و مدیریت IPLimit-Guard (مخصوص پنل‌های سنایی و تانل)     ║${NC}"
+echo -e "${GREEN}╠════════════════════════════════════════════════════════════════════╣${NC}"
+echo -e "║  ${CYAN}1.${NC} نصب تک‌سرور روی ایران اوت‌باندی (با لینک vmess/vless/trojan)  ║"
+echo -e "║  ${CYAN}2.${NC} نصب هاب مرکزی چندپنله روی سرور خارج (+ پنل مادر v3.7.0)       ║"
+echo -e "║  ${CYAN}3.${NC} اتصال پنل مستقل ایران (v2.8 / v2.9) به هاب سرور خارج          ║"
+echo -e "║  ${CYAN}4.${NC} اتصال سرور تانل ایران بدون پنل (v1 / v2) به هاب سرور خارج     ║"
+echo -e "║  ${CYAN}5.${NC} تست سلامت اتصال به Xray و تلگرام (iplimit-guard check)        ║"
+echo -e "║  ${CYAN}6.${NC} مشاهده لاگ زنده (journalctl)                                  ║"
+echo -e "║  ${CYAN}7.${NC} آن‌اینستال کامل (حذف ۱۰۰٪ سرویس، فایروال و فایل‌ها)           ║"
+echo -e "║  ${CYAN}0.${NC} خروج                                                          ║"
+echo -e "${GREEN}╚════════════════════════════════════════════════════════════════════╝${NC}"
+read -rp "گزینه مورد نظر را وارد کنید [0-7]: " CHOICE
 
 case "$CHOICE" in
-    1) install_kharej_hub ;;
-    2) install_iran_standalone_panel ;;
-    3) install_iran_tunnel_enforcer ;;
-    4) "$BIN_DST" check -config "$CFG_FILE" ;;
-    5) journalctl -u iplimit-guard -f -n 50 ;;
-    6) uninstall_all ;;
+    1) install_iran_all_in_one ;;
+    2) install_kharej_hub ;;
+    3) install_iran_standalone_panel ;;
+    4) install_iran_tunnel_enforcer ;;
+    5) "$BIN_DST" check -config "$CFG_FILE" ;;
+    6) journalctl -u iplimit-guard -f -n 50 ;;
+    7) uninstall_all ;;
     0) exit 0 ;;
     *) echo -e "${RED}گزینه نامعتبر است.${NC}" ;;
 esac

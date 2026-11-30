@@ -21,6 +21,7 @@ import (
 	"iplimit-guard/internal/hub"
 	"iplimit-guard/internal/limiter"
 	"iplimit-guard/internal/models"
+	xrayproxy "iplimit-guard/internal/proxy"
 	"iplimit-guard/internal/sanaei"
 )
 
@@ -146,6 +147,22 @@ func runCheck(args []string) {
 		}
 	}
 
+	if cfg.Roles.Hub && strings.TrimSpace(cfg.Hub.BotToken) != "" {
+		tb, bErr := bot.NewBot(cfg.Hub.BotToken, cfg.Hub.AdminChatIDs, cfg.Hub.BotProxyURL, nil, nil)
+		if bErr != nil {
+			fmt.Printf("❌ خطا در ساخت کلاینت تلگرام (بررسی فرمت لینک پروکسی/vmess): %v\n", bErr)
+		} else {
+			tCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			botUser, gErr := tb.CheckConnection(tCtx)
+			cancel()
+			if gErr != nil {
+				fmt.Printf("❌ خطا در اتصال به تلگرام: %v\n", gErr)
+			} else {
+				fmt.Printf("✅ اتصال به ربات تلگرام برقرار شد: %s\n", botUser)
+			}
+		}
+	}
+
 	if !cfg.Roles.Hub && cfg.HubConn.HubURL != "" {
 		cli, cErr := hub.NewClient(cfg.HubConn.HubURL, cfg.HubConn.SecretToken, cfg.HubConn.ProxyURL, cfg.TargetGroup)
 		if cErr != nil {
@@ -196,6 +213,15 @@ func runDaemon(args []string) {
 		}
 		if port > 0 {
 			exemptPorts = append(exemptPorts, port)
+		}
+	}
+	for _, pLink := range []string{cfg.Hub.BotProxyURL, cfg.HubConn.ProxyURL} {
+		if pHost := xrayproxy.ExtractServerHost(pLink); pHost != "" {
+			if ip := net.ParseIP(pHost); ip != nil {
+				initialProtected = append(initialProtected, ip.String())
+			} else if addrs, rErr := net.LookupHost(pHost); rErr == nil {
+				initialProtected = append(initialProtected, addrs...)
+			}
 		}
 	}
 
