@@ -1,5 +1,9 @@
 # IPLimit-Guard
 
+<p align="center">
+  <b>English</b> | <a href="README.fa.md">فارسی (توضیحات فارسی)</a>
+</p>
+
 **Lightweight, zero-disk-wear, kernel-level IP Limiter and Multi-Panel Telegram Bot for [3x-ui (Sanaei)](https://github.com/MHSanaei/3x-ui) — built for both standalone outbound servers (`v2.x`) and tunneled multi-node clusters (`v3.x`).**
 
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
