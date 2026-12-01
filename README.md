@@ -81,7 +81,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/similook/iplimit-guard/main/sc
 
 ## Interactive Menu Overview
 
-Running `install.sh` opens a clean 4-option menu:
+Running `install.sh` (or typing `iplimit-menu` anytime after install) opens a clean 5-option menu:
 
 ```text
 ==========================================
@@ -89,8 +89,9 @@ Running `install.sh` opens a clean 4-option menu:
 ==========================================
   1. Install
   2. Edit Settings
-  3. Uninstall
-  4. Exit
+  3. Update
+  4. Uninstall
+  5. Exit
 ==========================================
 ```
 

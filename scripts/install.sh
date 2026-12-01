@@ -17,6 +17,7 @@ if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
 fi
 
 BIN_DST="/usr/local/bin/iplimit-guard"
+MENU_DST="/usr/local/bin/iplimit-menu"
 CFG_DIR="/etc/iplimit-guard"
 CFG_FILE="${CFG_DIR}/config.yaml"
 SERVICE_FILE="/etc/systemd/system/iplimit-guard.service"
@@ -228,6 +229,18 @@ install_binary() {
     fi
     chmod +x "$tmp_bin"
     mv -f "$tmp_bin" "$BIN_DST"
+
+    # Also save menu shortcut (`iplimit-menu`) so the user can reopen this menu anytime
+    if [[ -f "$0" && "$0" != /dev/fd/* && "$0" != /proc/* ]]; then
+        cp -f "$0" "${MENU_DST}.tmp" && chmod +x "${MENU_DST}.tmp" && mv -f "${MENU_DST}.tmp" "$MENU_DST"
+    else
+        start_temp_download_proxy "$proxy_link"
+        if curl -fLs --connect-timeout 10 --max-time 30 "${CURL_PROXY_ARGS[@]}" \
+            "https://raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/install.sh" -o "${MENU_DST}.tmp" 2>/dev/null; then
+            chmod +x "${MENU_DST}.tmp" && mv -f "${MENU_DST}.tmp" "$MENU_DST"
+        fi
+        cleanup_temp_proxy
+    fi
 }
 
 detect_xui_panel_port() {
@@ -609,8 +622,51 @@ uninstall_all() {
     ipset destroy iplimit_wl_v6 2>/dev/null || true
 
     rm -f "$BIN_DST"
+    rm -f "$MENU_DST"
     rm -rf "$CFG_DIR"
     echo -e "${GREEN}[OK] IPLimit-Guard completely uninstalled and firewall restored.${NC}"
+}
+
+update_script_and_binary() {
+    if [[ ! -f "$CFG_FILE" || ! -x "$BIN_DST" ]]; then
+        echo ""
+        echo -e "${YELLOW}[WARN] IPLimit-Guard is not installed on this server!${NC}"
+        echo -e "${YELLOW}       Please go back to the Main Menu and choose '1. Install' first.${NC}"
+        echo ""
+        read -rp "Press Enter to return to Main Menu..." _
+        menu_main
+        return
+    fi
+
+    local old_ver
+    old_ver=$("$BIN_DST" version 2>/dev/null || echo "unknown")
+    echo ""
+    echo -e "${CYAN}--- Update IPLimit-Guard & Installer Script ---${NC}"
+    echo -e "Current version: ${YELLOW}${old_ver}${NC}"
+
+    local saved_proxy=""
+    saved_proxy=$(grep -E '^[[:space:]]*(bot_proxy_url|proxy_url):' "$CFG_FILE" | head -n1 | sed -E "s/^[^:]+:[[:space:]]*['\"]?//; s/['\"]?[[:space:]]*$//" || true)
+
+    echo -e "${YELLOW}Press Enter to download directly (or via saved proxy), or paste a config link (vmess/vless/trojan/socks5):${NC}"
+    read -rp "Proxy link for update [Enter = auto]: " upd_proxy
+    if [[ -z "$upd_proxy" ]]; then
+        upd_proxy="$saved_proxy"
+    fi
+
+    install_binary "$upd_proxy"
+
+    local new_ver
+    new_ver=$("$BIN_DST" version 2>/dev/null || echo "unknown")
+    echo -e "${GREEN}[OK] Updated binary: ${old_ver} -> ${new_ver}${NC}"
+    echo -e "${GREEN}[OK] Updated shortcut menu: ${MENU_DST} (your config.yaml was kept intact)${NC}"
+
+    systemctl restart iplimit-guard.service || true
+    sleep 1
+    echo ""
+    "$BIN_DST" check -config "$CFG_FILE" || true
+    echo ""
+    read -rp "Press Enter to return to Main Menu..." _
+    menu_main
 }
 
 edit_settings() {
@@ -628,7 +684,7 @@ edit_settings() {
     if ! "$BIN_DST" version 2>/dev/null | grep -Eq 'v1\.[1-9]|v[2-9]'; then
         echo -e "${CYAN}[*] Updating binary to support Edit Settings...${NC}"
         local existing_proxy=""
-        existing_proxy=$(grep -E '^\s*(bot_proxy_url|proxy_url):' "$CFG_FILE" | head -n1 | sed -E "s/^[^:]+:[[:space:]]*['\"]?//; s/['\"]?[[:space:]]*$//" || true)
+        existing_proxy=$(grep -E '^[[:space:]]*(bot_proxy_url|proxy_url):' "$CFG_FILE" | head -n1 | sed -E "s/^[^:]+:[[:space:]]*['\"]?//; s/['\"]?[[:space:]]*$//" || true)
         install_binary "$existing_proxy"
     fi
 
@@ -654,16 +710,18 @@ menu_main() {
     echo -e "${GREEN}==========================================${NC}"
     echo -e "  ${CYAN}1.${NC} Install"
     echo -e "  ${CYAN}2.${NC} Edit Settings"
-    echo -e "  ${CYAN}3.${NC} Uninstall"
-    echo -e "  ${CYAN}4.${NC} Exit"
+    echo -e "  ${CYAN}3.${NC} Update"
+    echo -e "  ${CYAN}4.${NC} Uninstall"
+    echo -e "  ${CYAN}5.${NC} Exit"
     echo -e "${GREEN}==========================================${NC}"
-    read -rp "Choose [1-4]: " main_choice
+    read -rp "Choose [1-5]: " main_choice
 
     case "$main_choice" in
         1) menu_install ;;
         2) edit_settings ;;
-        3) uninstall_all ;;
-        4) exit 0 ;;
+        3) update_script_and_binary ;;
+        4) uninstall_all ;;
+        5) exit 0 ;;
         *) echo -e "${RED}Invalid option.${NC}"; menu_main ;;
     esac
 }
