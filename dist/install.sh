@@ -608,21 +608,57 @@ uninstall_all() {
     echo -e "${GREEN}[OK] IPLimit-Guard completely uninstalled and firewall restored.${NC}"
 }
 
+edit_settings() {
+    if [[ ! -f "$CFG_FILE" || ! -x "$BIN_DST" ]]; then
+        echo ""
+        echo -e "${YELLOW}[WARN] IPLimit-Guard is not installed on this server!${NC}"
+        echo -e "${YELLOW}       Please go back to the Main Menu and choose '1. Install' first.${NC}"
+        echo ""
+        read -rp "Press Enter to return to Main Menu..." _
+        menu_main
+        return
+    fi
+
+    # Upgrade older v1.0.x binary automatically if it doesn't include the built-in `edit` command yet
+    if ! "$BIN_DST" version 2>/dev/null | grep -Eq 'v1\.[1-9]|v[2-9]'; then
+        echo -e "${CYAN}[*] Updating binary to support Edit Settings...${NC}"
+        local existing_proxy=""
+        existing_proxy=$(grep -E '^\s*(bot_proxy_url|proxy_url):' "$CFG_FILE" | head -n1 | sed -E "s/^[^:]+:[[:space:]]*['\"]?//; s/['\"]?[[:space:]]*$//" || true)
+        install_binary "$existing_proxy"
+    fi
+
+    local rc=0
+    "$BIN_DST" edit -config "$CFG_FILE" || rc=$?
+
+    if [[ "$rc" -eq 10 ]]; then
+        echo -e "${CYAN}[*] Applying changes and restarting iplimit-guard service...${NC}"
+        systemctl restart iplimit-guard.service || true
+        sleep 1
+        echo ""
+        "$BIN_DST" check -config "$CFG_FILE" || true
+        echo ""
+        read -rp "Press Enter to return to Main Menu..." _
+    fi
+    menu_main
+}
+
 menu_main() {
     echo ""
     echo -e "${GREEN}==========================================${NC}"
     echo -e "${BOLD}         IPLimit-Guard Installer${NC}"
     echo -e "${GREEN}==========================================${NC}"
     echo -e "  ${CYAN}1.${NC} Install"
-    echo -e "  ${CYAN}2.${NC} Uninstall"
-    echo -e "  ${CYAN}3.${NC} Exit"
+    echo -e "  ${CYAN}2.${NC} Edit Settings"
+    echo -e "  ${CYAN}3.${NC} Uninstall"
+    echo -e "  ${CYAN}4.${NC} Exit"
     echo -e "${GREEN}==========================================${NC}"
-    read -rp "Choose [1-3]: " main_choice
+    read -rp "Choose [1-4]: " main_choice
 
     case "$main_choice" in
         1) menu_install ;;
-        2) uninstall_all ;;
-        3) exit 0 ;;
+        2) edit_settings ;;
+        3) uninstall_all ;;
+        4) exit 0 ;;
         *) echo -e "${RED}Invalid option.${NC}"; menu_main ;;
     esac
 }

@@ -11,8 +11,9 @@ bash <(curl -Ls https://raw.githubusercontent.com/similook/iplimit-guard/main/sc
 ### Menu Flow
 1. **Main Menu:**
    - `1. Install`
-   - `2. Uninstall`
-   - `3. Exit`
+   - `2. Edit Settings` *(Lists all current settings — Bot Token, Admin ID, Proxy/Config link, Hub URL, Secret Token, Ban Duration, Default IP Limit, Exempt Ports, Whitelist — to edit any field directly; if not installed yet, tells you to install first)*
+   - `3. Uninstall`
+   - `4. Exit`
 2. **If `1` (Install):**
    - `1. Outbound (Iran 3x-ui v2.x)`
      - Asks if the server reaches GitHub directly (press **Enter** if yes, or paste any `vmess://` / `vless://` / `trojan://` / `socks5://` link to route both GitHub download & Telegram!).

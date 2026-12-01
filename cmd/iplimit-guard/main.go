@@ -25,7 +25,7 @@ import (
 	"iplimit-guard/internal/sanaei"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -38,6 +38,8 @@ func main() {
 	switch os.Args[1] {
 	case "run":
 		runDaemon(os.Args[2:])
+	case "edit":
+		runEdit(os.Args[2:])
 	case "enable-online-stats":
 		runEnableOnlineStats(os.Args[2:])
 	case "check":
@@ -62,11 +64,31 @@ func printUsage() {
 
 Usage:
   iplimit-guard run -config /etc/iplimit-guard/config.yaml
+  iplimit-guard edit -config /etc/iplimit-guard/config.yaml
   iplimit-guard check -config /etc/iplimit-guard/config.yaml
   iplimit-guard enable-online-stats -db /etc/x-ui/x-ui.db
   iplimit-guard uninstall
   iplimit-guard version
 `, version)
+}
+
+func runEdit(args []string) {
+	fs := flag.NewFlagSet("edit", flag.ExitOnError)
+	cfgPath := fs.String("config", "/etc/iplimit-guard/config.yaml", "Path to config.yaml")
+	_ = fs.Parse(args)
+
+	if _, err := os.Stat(*cfgPath); err != nil {
+		fmt.Println("[WARN] IPLimit-Guard is not installed on this server! Please install it first.")
+		os.Exit(2)
+	}
+	changed, err := config.RunInteractiveEditor(*cfgPath)
+	if err != nil {
+		log.Fatalf("[ERROR] %v", err)
+	}
+	if changed {
+		// Exit code 10 signals install.sh to restart systemd service & run health check
+		os.Exit(10)
+	}
 }
 
 func runUninstall(args []string) {
