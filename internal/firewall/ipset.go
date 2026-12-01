@@ -382,21 +382,28 @@ func (e *IPSetEnforcer) ActiveCount() int {
 		return c
 	}
 
-	out, err := runCmd(3*time.Second, "ipset", "list", e.setV4, "-t")
-	if err != nil {
-		return 0
-	}
-	// Header output contains `Number of entries: N`
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "Number of entries:") {
-			numStr := strings.TrimSpace(strings.TrimPrefix(line, "Number of entries:"))
-			if n, convErr := strconv.Atoi(numStr); convErr == nil {
-				return n
+	countSet := func(name string) int {
+		out, err := runCmd(3*time.Second, "ipset", "list", name, "-t")
+		if err != nil {
+			return 0
+		}
+		for _, line := range strings.Split(out, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "Number of entries:") {
+				numStr := strings.TrimSpace(strings.TrimPrefix(line, "Number of entries:"))
+				if n, convErr := strconv.Atoi(numStr); convErr == nil {
+					return n
+				}
 			}
 		}
+		return 0
 	}
-	return 0
+
+	total := countSet(e.setV4)
+	if hasIP6Tables() {
+		total += countSet(e.setV6)
+	}
+	return total
 }
 
 func terminateActiveFlows(ip string) {

@@ -140,9 +140,12 @@ elif low.startswith("vless://"):
         q.get("pbk", ""), q.get("sid", ""), q.get("fp", ""), q.get("spx", ""),
         insecure=q.get("allowInsecure", "").lower() in ("1", "true")
     )
+    user_obj = {"id": u.username, "encryption": "none"}
+    if q.get("flow"):
+        user_obj["flow"] = q["flow"]
     outbound = {
         "protocol": "vless",
-        "settings": {"vnext": [{"address": u.hostname, "port": int(u.port), "users": [{"id": u.username, "encryption": "none"}]}]},
+        "settings": {"vnext": [{"address": u.hostname, "port": int(u.port), "users": [user_obj]}]},
         "streamSettings": stream
     }
 elif low.startswith("trojan://"):
@@ -204,25 +207,27 @@ install_firewall_deps() {
 
 install_binary() {
     local proxy_link="${1:-}"
+    local tmp_bin="${BIN_DST}.tmp"
     mkdir -p "$CFG_DIR"
 
     if [[ -f "./${BIN_NAME}" ]]; then
-        cp -f "./${BIN_NAME}" "$BIN_DST"
+        cp -f "./${BIN_NAME}" "$tmp_bin"
     elif [[ -f "./dist/${BIN_NAME}" ]]; then
-        cp -f "./dist/${BIN_NAME}" "$BIN_DST"
+        cp -f "./dist/${BIN_NAME}" "$tmp_bin"
     elif [[ -f "./iplimit-guard" ]]; then
-        cp -f "./iplimit-guard" "$BIN_DST"
+        cp -f "./iplimit-guard" "$tmp_bin"
     else
         start_temp_download_proxy "$proxy_link"
         echo -e "${CYAN}[*] Downloading ${BIN_NAME} from GitHub (${GITHUB_REPO})...${NC}"
         local url_rel="https://github.com/${GITHUB_REPO}/releases/latest/download/${BIN_NAME}"
         local url_raw="https://raw.githubusercontent.com/${GITHUB_REPO}/main/dist/${BIN_NAME}"
-        if ! curl -fL --connect-timeout 15 --max-time 180 "${CURL_PROXY_ARGS[@]}" "$url_rel" -o "$BIN_DST" 2>/dev/null; then
-            curl -fL --connect-timeout 15 --max-time 180 "${CURL_PROXY_ARGS[@]}" "$url_raw" -o "$BIN_DST"
+        if ! curl -fL --connect-timeout 15 --max-time 180 "${CURL_PROXY_ARGS[@]}" "$url_rel" -o "$tmp_bin" 2>/dev/null; then
+            curl -fL --connect-timeout 15 --max-time 180 "${CURL_PROXY_ARGS[@]}" "$url_raw" -o "$tmp_bin"
         fi
         cleanup_temp_proxy
     fi
-    chmod +x "$BIN_DST"
+    chmod +x "$tmp_bin"
+    mv -f "$tmp_bin" "$BIN_DST"
 }
 
 detect_xui_panel_port() {

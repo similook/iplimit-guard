@@ -119,6 +119,13 @@ func (l *OutboundLink) buildMinimalXrayJSON(localPort int) ([]byte, error) {
 	var outbound map[string]any
 	switch l.Scheme {
 	case "vless":
+		userObj := map[string]any{
+			"id":         l.Password,
+			"encryption": "none",
+		}
+		if l.Flow != "" {
+			userObj["flow"] = l.Flow
+		}
 		outbound = map[string]any{
 			"protocol": "vless",
 			"settings": map[string]any{
@@ -126,12 +133,7 @@ func (l *OutboundLink) buildMinimalXrayJSON(localPort int) ([]byte, error) {
 					map[string]any{
 						"address": l.ServerHost,
 						"port":    l.ServerPort,
-						"users": []any{
-							map[string]any{
-								"id":         l.Password,
-								"encryption": "none",
-							},
-						},
+						"users":   []any{userObj},
 					},
 				},
 			},

@@ -66,6 +66,7 @@ type OutboundLink struct {
 	RealitySid    string
 	RealityFp     string
 	RealitySpx    string
+	Flow          string
 
 	bridgeOnce sync.Once
 	bridgeAddr string
@@ -262,6 +263,7 @@ func parseVLESSLink(raw string) (*OutboundLink, error) {
 		RealitySid:    strings.TrimSpace(q.Get("sid")),
 		RealityFp:     strings.TrimSpace(q.Get("fp")),
 		RealitySpx:    strings.TrimSpace(q.Get("spx")),
+		Flow:          strings.TrimSpace(q.Get("flow")),
 	}, nil
 }
 
@@ -324,14 +326,15 @@ func parseTrojanLink(raw string) (*OutboundLink, error) {
 		RealitySid:    strings.TrimSpace(q.Get("sid")),
 		RealityFp:     strings.TrimSpace(q.Get("fp")),
 		RealitySpx:    strings.TrimSpace(q.Get("spx")),
+		Flow:          strings.TrimSpace(q.Get("flow")),
 	}, nil
 }
 
 // DialContext establishes a proxied TCP connection to `targetAddr` (e.g. "api.telegram.org:443")
 // through the parsed `vmess://`, `vless://`, or `trojan://` outbound link.
 func (l *OutboundLink) DialContext(ctx context.Context, network, targetAddr string) (net.Conn, error) {
-	// If the link uses Reality or gRPC/XHTTP, seamlessly bridge via local Xray binary if available
-	if l.Security == "reality" || l.Network == "grpc" || l.Network == "xhttp" {
+	// If the link uses Reality, XTLS Vision flow, or gRPC/XHTTP, seamlessly bridge via local Xray binary
+	if l.Security == "reality" || l.Flow != "" || l.Network == "grpc" || l.Network == "xhttp" {
 		return l.dialViaLocalXrayBridge(ctx, network, targetAddr)
 	}
 
