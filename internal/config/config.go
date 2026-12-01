@@ -95,9 +95,9 @@ func DefaultConfig() *Config {
 			DBPath:            "/etc/x-ui/x-ui.db",
 			XrayConfigPath:    "/usr/local/x-ui/bin/config.json",
 			XrayAPIServer:     "",
-			ScanIntervalSec:   5,
-			ActiveWindowSec:   50,
-			SlotHoldSec:       75,
+			ScanIntervalSec:   60,
+			ActiveWindowSec:   70,
+			SlotHoldSec:       95,
 			DefaultLimitIP:    0,
 			BanMinutes:        10,
 			SelectionStrategy: "ban_newest",
@@ -119,13 +119,13 @@ func (c *Config) applyDefaults() {
 	if c.Panel.XrayConfigPath == "" {
 		c.Panel.XrayConfigPath = "/usr/local/x-ui/bin/config.json"
 	}
-	if c.Panel.ScanIntervalSec < 2 {
-		c.Panel.ScanIntervalSec = 5
+	if c.Panel.ScanIntervalSec < 5 {
+		c.Panel.ScanIntervalSec = 60
 	}
-	if c.Panel.ActiveWindowSec < 15 {
-		c.Panel.ActiveWindowSec = 50
+	if c.Panel.ActiveWindowSec < c.Panel.ScanIntervalSec+10 {
+		c.Panel.ActiveWindowSec = c.Panel.ScanIntervalSec + 10
 	}
-	if c.Panel.SlotHoldSec < c.Panel.ActiveWindowSec {
+	if c.Panel.SlotHoldSec < c.Panel.ActiveWindowSec+25 {
 		c.Panel.SlotHoldSec = c.Panel.ActiveWindowSec + 25
 	}
 	if c.Panel.BanMinutes < 1 {

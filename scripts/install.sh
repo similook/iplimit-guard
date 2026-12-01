@@ -349,9 +349,9 @@ hub:
 panel:
   db_path: "/etc/x-ui/x-ui.db"
   xray_config_path: "/usr/local/x-ui/bin/config.json"
-  scan_interval_sec: 5
-  active_window_sec: 50
-  slot_hold_sec: 75
+  scan_interval_sec: 60
+  active_window_sec: 70
+  slot_hold_sec: 95
   default_limit_ip: 0
   ban_minutes: ${BAN_MIN}
   selection_strategy: "ban_newest"
@@ -387,9 +387,9 @@ hub_client:
 panel:
   db_path: "/etc/x-ui/x-ui.db"
   xray_config_path: "/usr/local/x-ui/bin/config.json"
-  scan_interval_sec: 5
-  active_window_sec: 50
-  slot_hold_sec: 75
+  scan_interval_sec: 60
+  active_window_sec: 70
+  slot_hold_sec: 95
   default_limit_ip: 0
   ban_minutes: ${BAN_MIN}
   selection_strategy: "ban_newest"
@@ -454,9 +454,9 @@ hub:
 panel:
   db_path: "/etc/x-ui/x-ui.db"
   xray_config_path: "/usr/local/x-ui/bin/config.json"
-  scan_interval_sec: 5
-  active_window_sec: 50
-  slot_hold_sec: 75
+  scan_interval_sec: 60
+  active_window_sec: 70
+  slot_hold_sec: 95
   default_limit_ip: 0
   ban_minutes: ${BAN_MIN}
   selection_strategy: "ban_newest"

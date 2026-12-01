@@ -311,15 +311,21 @@ func buildEditItems(cfg *Config, state *RuntimeState) []editItem {
 			label: "Scan Interval (seconds)",
 			value: func() string { return fmt.Sprintf("%ds", cfg.Panel.ScanIntervalSec) },
 			apply: func(r *bufio.Reader) (bool, error) {
-				val := promptLine(r, fmt.Sprintf("New Scan Interval in seconds [2-60, current %d]: ", cfg.Panel.ScanIntervalSec))
+				val := promptLine(r, fmt.Sprintf("New Scan Interval in seconds [5-600, current %d]: ", cfg.Panel.ScanIntervalSec))
 				if val == "" {
 					return false, nil
 				}
 				n, err := strconv.Atoi(val)
-				if err != nil || n < 2 || n > 60 {
-					return false, fmt.Errorf("enter a number between 2 and 60")
+				if err != nil || n < 5 || n > 600 {
+					return false, fmt.Errorf("enter a number between 5 and 600")
 				}
 				cfg.Panel.ScanIntervalSec = n
+				if cfg.Panel.ActiveWindowSec < n+10 {
+					cfg.Panel.ActiveWindowSec = n + 10
+				}
+				if cfg.Panel.SlotHoldSec < cfg.Panel.ActiveWindowSec+25 {
+					cfg.Panel.SlotHoldSec = cfg.Panel.ActiveWindowSec + 25
+				}
 				return true, nil
 			},
 		})
