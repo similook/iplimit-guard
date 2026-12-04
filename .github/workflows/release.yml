@@ -34,11 +34,8 @@ jobs:
 
       - name: Package Offline Bundles (with bundled Xray-core for restricted servers)
         run: |
-          XRAY_VER=$(curl -fsSL https://api.github.com/repos/XTLS/Xray-core/releases/latest | grep -Po '"tag_name":\s*"\K[^"]+' | head -n1)
-          echo "Bundling Xray-core ${XRAY_VER}"
-
-          # amd64 offline bundle
-          curl -fL "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VER}/Xray-linux-64.zip" -o .tmp-xray/xray-amd64.zip
+          # Download directly via /releases/latest/download/ to avoid unauthenticated api.github.com 403 rate limits
+          curl -fL "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip" -o .tmp-xray/xray-amd64.zip
           mkdir -p .tmp-xray/pkg-amd64/iplimit-guard-offline
           unzip -q -o .tmp-xray/xray-amd64.zip xray -d .tmp-xray/pkg-amd64/iplimit-guard-offline/
           mv .tmp-xray/pkg-amd64/iplimit-guard-offline/xray .tmp-xray/pkg-amd64/iplimit-guard-offline/iplimit-xray-linux-amd64
@@ -47,8 +44,7 @@ jobs:
           chmod +x .tmp-xray/pkg-amd64/iplimit-guard-offline/*
           tar -czf dist/offline/iplimit-guard-offline-amd64.tar.gz -C .tmp-xray/pkg-amd64 iplimit-guard-offline
 
-          # arm64 offline bundle
-          curl -fL "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VER}/Xray-linux-arm64-v8a.zip" -o .tmp-xray/xray-arm64.zip
+          curl -fL "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-arm64-v8a.zip" -o .tmp-xray/xray-arm64.zip
           mkdir -p .tmp-xray/pkg-arm64/iplimit-guard-offline
           unzip -q -o .tmp-xray/xray-arm64.zip xray -d .tmp-xray/pkg-arm64/iplimit-guard-offline/
           mv .tmp-xray/pkg-arm64/iplimit-guard-offline/xray .tmp-xray/pkg-arm64/iplimit-guard-offline/iplimit-xray-linux-arm64
