@@ -1,10 +1,15 @@
 package config
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"gopkg.in/yaml.v3"
@@ -12,20 +17,29 @@ import (
 )
 
 // Config defines the complete configuration for iplimit-guard.
-// A single binary can run any combination of Hub, Panel Monitor, and Kernel Enforcer.
+// A single binary can run any combination of Hub, Web Panel, Panel Monitor, and Kernel Enforcer.
 type Config struct {
 	AgentID     string `yaml:"agent_id" json:"agent_id"`         // Unique ID, e.g. "iran-panel-1", "kharej-master", "iran-tun-v1"
-	AgentName   string `yaml:"agent_name" json:"agent_name"`     // Human-readable Persian/English name shown in Telegram Bot
-	TargetGroup string `yaml:"target_group" json:"target_group"` // Group linking a Panel to its Enforcer(s), e.g. "cluster-main" or "iran-panel-1"
+	AgentName   string `yaml:"agent_name" json:"agent_name"`     // Human-readable Persian/English name shown in Telegram Bot & Web UI
+	TargetGroup string `yaml:"target_group" json:"target_group"` // Group linking a Panel to its Enforcer(s), e.g. "kharej-cluster" or "iran-panel-1"
 
 	Roles RolesConfig `yaml:"roles" json:"roles"`
 
 	Hub      HubConfig      `yaml:"hub" json:"hub"`
+	Web      WebPanelConfig `yaml:"web" json:"web"`
 	HubConn  HubConnConfig  `yaml:"hub_client" json:"hub_client"`
 	Panel    PanelConfig    `yaml:"panel" json:"panel"`
 	Enforcer EnforcerConfig `yaml:"enforcer" json:"enforcer"`
 
-	StateFile string `yaml:"state_file" json:"state_file"` // Path to persist dynamic bot settings (ban_minutes, whitelist, etc.)
+	StateFile string `yaml:"state_file" json:"state_file"` // Path to persist dynamic bot/web settings
+}
+
+type WebPanelConfig struct {
+	Enabled      bool   `yaml:"enabled" json:"enabled"`             // Enable built-in 3x-ui-style HTTP Web Dashboard on Hub server
+	ListenAddr   string `yaml:"listen_addr" json:"listen_addr"`     // e.g. "0.0.0.0:2096"
+	BasePath     string `yaml:"base_path" json:"base_path"`         // e.g. "/" or "/guard"
+	Username     string `yaml:"username" json:"username"`           // Login username (default: "admin")
+	PasswordHash string `yaml:"password_hash" json:"password_hash"` // Salted SHA-256 hash ("salt$hex")
 }
 
 type RolesConfig struct {
@@ -91,6 +105,12 @@ func DefaultConfig() *Config {
 		Hub: HubConfig{
 			ListenAddr: "0.0.0.0:18080",
 		},
+		Web: WebPanelConfig{
+			Enabled:    false,
+			ListenAddr: "0.0.0.0:2096",
+			BasePath:   "/",
+			Username:   "admin",
+		},
 		Panel: PanelConfig{
 			DBPath:            "/etc/x-ui/x-ui.db",
 			XrayConfigPath:    "/usr/local/x-ui/bin/config.json",
@@ -140,9 +160,64 @@ func (c *Config) applyDefaults() {
 	if c.Enforcer.IPSetV6Name == "" {
 		c.Enforcer.IPSetV6Name = "iplimit_v6"
 	}
+	if c.Web.ListenAddr == "" {
+		c.Web.ListenAddr = "0.0.0.0:2096"
+	}
+	c.Web.BasePath = NormalizeBasePath(c.Web.BasePath)
+	if c.Web.Username == "" {
+		c.Web.Username = "admin"
+	}
 	if c.StateFile == "" {
 		c.StateFile = "/etc/iplimit-guard/state.json"
 	}
+}
+
+func NormalizeBasePath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" || p == "/" {
+		return "/"
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	p = strings.TrimRight(p, "/")
+	if p == "" {
+		return "/"
+	}
+	return p
+}
+
+// HashPassword produces a salted iterated SHA-256 password hash ("saltHex$digestHex").
+func HashPassword(plain string) string {
+	var salt [16]byte
+	_, _ = rand.Read(salt[:])
+	saltHex := hex.EncodeToString(salt[:])
+	return saltHex + "$" + deriveDigest(saltHex, plain)
+}
+
+// VerifyPassword compares a plaintext password against a stored HashPassword string (or legacy plain value).
+func VerifyPassword(stored, plain string) bool {
+	if stored == "" || plain == "" {
+		return false
+	}
+	parts := strings.SplitN(stored, "$", 2)
+	if len(parts) != 2 {
+		return subtle.ConstantTimeCompare([]byte(stored), []byte(plain)) == 1
+	}
+	expected := deriveDigest(parts[0], plain)
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(parts[1])) == 1
+}
+
+func deriveDigest(saltHex, plain string) string {
+	buf := []byte(saltHex + ":" + plain)
+	sum := sha256.Sum256(buf)
+	for i := 0; i < 10000; i++ {
+		next := make([]byte, 0, len(sum)+len(saltHex))
+		next = append(next, sum[:]...)
+		next = append(next, saltHex...)
+		sum = sha256.Sum256(next)
+	}
+	return hex.EncodeToString(sum[:])
 }
 
 // RuntimeState manages thread-safe mutable settings controlled via the Telegram Bot.
@@ -160,6 +235,9 @@ func NewRuntimeState(path string, initialBanMin int, initialStrategy string, ini
 			SelectionStrategy:   initialStrategy,
 			ExtraWhitelist:      append([]string{}, initialWhitelist...),
 			PanelDefaultLimitIP: make(map[string]int),
+			PanelBanMinutes:     make(map[string]int),
+			PanelScanInterval:   make(map[string]int),
+			RegisteredServers:   []models.RegisteredServer{},
 		},
 	}
 	rs.load()
@@ -186,6 +264,15 @@ func (rs *RuntimeState) load() {
 	}
 	if loaded.PanelDefaultLimitIP != nil {
 		rs.settings.PanelDefaultLimitIP = loaded.PanelDefaultLimitIP
+	}
+	if loaded.PanelBanMinutes != nil {
+		rs.settings.PanelBanMinutes = loaded.PanelBanMinutes
+	}
+	if loaded.PanelScanInterval != nil {
+		rs.settings.PanelScanInterval = loaded.PanelScanInterval
+	}
+	if loaded.RegisteredServers != nil {
+		rs.settings.RegisteredServers = loaded.RegisteredServers
 	}
 }
 
@@ -215,9 +302,18 @@ func (rs *RuntimeState) Get() models.DynamicSettings {
 		SelectionStrategy:   rs.settings.SelectionStrategy,
 		ExtraWhitelist:      append([]string{}, rs.settings.ExtraWhitelist...),
 		PanelDefaultLimitIP: make(map[string]int, len(rs.settings.PanelDefaultLimitIP)),
+		PanelBanMinutes:     make(map[string]int, len(rs.settings.PanelBanMinutes)),
+		PanelScanInterval:   make(map[string]int, len(rs.settings.PanelScanInterval)),
+		RegisteredServers:   append([]models.RegisteredServer{}, rs.settings.RegisteredServers...),
 	}
 	for k, v := range rs.settings.PanelDefaultLimitIP {
 		cp.PanelDefaultLimitIP[k] = v
+	}
+	for k, v := range rs.settings.PanelBanMinutes {
+		cp.PanelBanMinutes[k] = v
+	}
+	for k, v := range rs.settings.PanelScanInterval {
+		cp.PanelScanInterval[k] = v
 	}
 	return cp
 }
@@ -272,5 +368,67 @@ func (rs *RuntimeState) SetPanelDefaultLimit(panelID string, limit int) error {
 	} else {
 		rs.settings.PanelDefaultLimitIP[panelID] = limit
 	}
+	return rs.saveLocked()
+}
+
+func (rs *RuntimeState) SetPanelOverrides(panelID string, defaultLimit, banMinutes, scanInterval int) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.settings.PanelDefaultLimitIP == nil {
+		rs.settings.PanelDefaultLimitIP = make(map[string]int)
+	}
+	if rs.settings.PanelBanMinutes == nil {
+		rs.settings.PanelBanMinutes = make(map[string]int)
+	}
+	if rs.settings.PanelScanInterval == nil {
+		rs.settings.PanelScanInterval = make(map[string]int)
+	}
+	if defaultLimit <= 0 {
+		delete(rs.settings.PanelDefaultLimitIP, panelID)
+	} else {
+		rs.settings.PanelDefaultLimitIP[panelID] = defaultLimit
+	}
+	if banMinutes <= 0 {
+		delete(rs.settings.PanelBanMinutes, panelID)
+	} else {
+		rs.settings.PanelBanMinutes[panelID] = banMinutes
+	}
+	if scanInterval < 5 {
+		delete(rs.settings.PanelScanInterval, panelID)
+	} else {
+		rs.settings.PanelScanInterval[panelID] = scanInterval
+	}
+	return rs.saveLocked()
+}
+
+func (rs *RuntimeState) UpsertRegisteredServer(srv models.RegisteredServer) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	for i := range rs.settings.RegisteredServers {
+		if rs.settings.RegisteredServers[i].AgentID == srv.AgentID {
+			rs.settings.RegisteredServers[i].AgentName = srv.AgentName
+			rs.settings.RegisteredServers[i].ServerType = srv.ServerType
+			rs.settings.RegisteredServers[i].TargetGroup = srv.TargetGroup
+			rs.settings.RegisteredServers[i].Notes = srv.Notes
+			return rs.saveLocked()
+		}
+	}
+	rs.settings.RegisteredServers = append(rs.settings.RegisteredServers, srv)
+	return rs.saveLocked()
+}
+
+func (rs *RuntimeState) DeleteRegisteredServer(agentID string) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	out := make([]models.RegisteredServer, 0, len(rs.settings.RegisteredServers))
+	for _, s := range rs.settings.RegisteredServers {
+		if s.AgentID != agentID {
+			out = append(out, s)
+		}
+	}
+	rs.settings.RegisteredServers = out
+	delete(rs.settings.PanelDefaultLimitIP, agentID)
+	delete(rs.settings.PanelBanMinutes, agentID)
+	delete(rs.settings.PanelScanInterval, agentID)
 	return rs.saveLocked()
 }

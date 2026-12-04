@@ -81,10 +81,23 @@ type AgentHeartbeat struct {
 	LastSeenUnix  int64    `json:"last_seen_unix"`
 }
 
-// DynamicSettings holds settings changeable live from the Telegram Bot.
+// RegisteredServer represents a server/panel explicitly added or managed from the Web Panel.
+type RegisteredServer struct {
+	AgentID     string `json:"agent_id"`
+	AgentName   string `json:"agent_name"`
+	ServerType  string `json:"server_type"`  // "foreign-master", "iran-outbound", "iran-node"
+	TargetGroup string `json:"target_group"` // e.g. "kharej-cluster" or agent_id
+	Notes       string `json:"notes,omitempty"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+// DynamicSettings holds settings changeable live from the Telegram Bot or Web Panel.
 type DynamicSettings struct {
-	BanMinutes          int            `json:"ban_minutes"`
-	SelectionStrategy   string         `json:"selection_strategy"` // "ban_newest" (default) or "ban_oldest"
-	ExtraWhitelist      []string       `json:"extra_whitelist"`
-	PanelDefaultLimitIP map[string]int `json:"panel_default_limit_ip"` // Optional fallback limitIp per panel_id when client's limitIp == 0
+	BanMinutes          int                `json:"ban_minutes"`
+	SelectionStrategy   string             `json:"selection_strategy"` // "ban_newest" (default) or "ban_oldest"
+	ExtraWhitelist      []string           `json:"extra_whitelist"`
+	PanelDefaultLimitIP map[string]int     `json:"panel_default_limit_ip"` // Optional fallback limitIp per panel_id when client's limitIp == 0
+	PanelBanMinutes     map[string]int     `json:"panel_ban_minutes"`      // Optional per-panel ban duration override (minutes)
+	PanelScanInterval   map[string]int     `json:"panel_scan_interval"`    // Optional per-panel scan interval override (seconds)
+	RegisteredServers   []RegisteredServer `json:"registered_servers"`     // Servers defined in Web Panel
 }

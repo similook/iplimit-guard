@@ -6,3 +6,5 @@
 config.yaml
 state.json
 *.exe
+dist/offline/
+.tmp-xray/

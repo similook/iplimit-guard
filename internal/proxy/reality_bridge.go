@@ -80,11 +80,25 @@ func (l *OutboundLink) dialViaLocalXrayBridge(ctx context.Context, network, targ
 }
 
 func findXrayBinary() string {
+	// 1. Dedicated bundled Xray installed by IPLimit-Guard Offline Bundle (works without 3x-ui!)
+	for _, candidate := range []string{
+		"/usr/local/bin/iplimit-xray",
+		"/etc/iplimit-guard/xray",
+	} {
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	// 2. Xray bundled inside 3x-ui (Sanaei)
 	matches, _ := filepath.Glob("/usr/local/x-ui/bin/xray-linux-*")
 	for _, m := range matches {
 		if info, err := os.Stat(m); err == nil && !info.IsDir() {
 			return m
 		}
+	}
+	// 3. System PATH fallback
+	if p, err := exec.LookPath("iplimit-xray"); err == nil {
+		return p
 	}
 	if p, err := exec.LookPath("xray"); err == nil {
 		return p

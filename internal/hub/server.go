@@ -27,11 +27,12 @@ type Server struct {
 	secretToken string
 	state       *config.RuntimeState
 
-	mu           sync.Mutex
-	agents       map[string]models.AgentHeartbeat // agent_id -> heartbeat
-	activeBans   map[string]models.ActiveBan      // ip -> ActiveBan
-	eventIPs     map[string]eventBanRef           // event_id -> group + ips (for 1-click Telegram unban)
-	protectedIPs map[string]struct{}              // Union of all discovered server/tunnel IPs across agents
+	mu               sync.Mutex
+	agents           map[string]models.AgentHeartbeat // agent_id -> heartbeat
+	activeBans       map[string]models.ActiveBan      // ip -> ActiveBan
+	eventIPs         map[string]eventBanRef           // event_id -> group + ips (for 1-click Telegram unban)
+	recentViolations []models.ViolationEvent          // Ring buffer of last 100 violations for Web UI
+	protectedIPs     map[string]struct{}              // Union of all discovered server/tunnel IPs across agents
 
 	seq      uint64
 	commands []models.EnforcerCommand
@@ -283,6 +284,10 @@ func (s *Server) ProcessViolation(ev models.ViolationEvent, alreadyEnforcedLocal
 			CreatedAt:   now,
 		}
 	}
+	s.recentViolations = append(s.recentViolations, ev)
+	if len(s.recentViolations) > 100 {
+		s.recentViolations = s.recentViolations[len(s.recentViolations)-100:]
+	}
 	cb := s.onViolation
 	s.mu.Unlock()
 
@@ -434,6 +439,65 @@ func (s *Server) GetProtectedIPs() []string {
 	sort.Strings(out)
 	return out
 }
+
+func (s *Server) ListRecentViolations() []models.ViolationEvent {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.recentViolations)
+	out := make([]models.ViolationEvent, n)
+	// Return newest first
+	for i := 0; i < n; i++ {
+		out[i] = s.recentViolations[n-1-i]
+	}
+	return out
+}
+
+func (s *Server) RemoveAgent(agentID string) {
+	s.mu.Lock()
+	delete(s.agents, agentID)
+	s.mu.Unlock()
+}
+
+func (s *Server) ManualBan(ip, targetGroup string, minutes int, reason string) {
+	ip = strings.TrimSpace(ip)
+	if ip == "" {
+		return
+	}
+	if minutes < 1 {
+		minutes = 10
+	}
+	if targetGroup == "" {
+		targetGroup = "*"
+	}
+	if reason == "" {
+		reason = "Manual Web Panel Ban"
+	}
+	now := time.Now()
+	durSec := minutes * 60
+	s.mu.Lock()
+	s.activeBans[ip] = models.ActiveBan{
+		IP:          ip,
+		Email:       reason,
+		UID:         "manual",
+		PanelID:     "web-panel",
+		PanelName:   "Web Panel",
+		TargetGroup: targetGroup,
+		BannedAt:    now,
+		ExpiresAt:   now.Add(time.Duration(durSec) * time.Second),
+	}
+	s.mu.Unlock()
+
+	s.PublishCommand(models.EnforcerCommand{
+		Action:      "ban",
+		IPs:         []string{ip},
+		DurationSec: durSec,
+		Reason:      reason,
+		TargetGroup: targetGroup,
+	})
+}
+
+func (s *Server) SecretToken() string { return s.secretToken }
+func (s *Server) ListenAddr() string  { return s.listenAddr }
 
 func (s *Server) collectCommandsSince(group string, since uint64) ([]models.EnforcerCommand, uint64) {
 	s.mu.Lock()

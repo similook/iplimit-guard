@@ -11,12 +11,15 @@ NC='\033[0m'
 GITHUB_REPO="${GITHUB_REPO:-similook/iplimit-guard}"
 
 ARCH=$(uname -m)
-BIN_NAME="iplimit-guard-linux-amd64"
+ARCH_TAG="amd64"
 if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" ]]; then
-    BIN_NAME="iplimit-guard-linux-arm64"
+    ARCH_TAG="arm64"
 fi
+BIN_NAME="iplimit-guard-linux-${ARCH_TAG}"
+XRAY_NAME="iplimit-xray-linux-${ARCH_TAG}"
 
 BIN_DST="/usr/local/bin/iplimit-guard"
+XRAY_DST="/usr/local/bin/iplimit-xray"
 MENU_DST="/usr/local/bin/iplimit-menu"
 CFG_DIR="/etc/iplimit-guard"
 CFG_FILE="${CFG_DIR}/config.yaml"
@@ -49,6 +52,12 @@ require_root() {
 
 find_local_xray() {
     local xbin=""
+    for candidate in "$XRAY_DST" "./${XRAY_NAME}" "./dist/${XRAY_NAME}" "./xray"; do
+        if [[ -x "$candidate" ]]; then
+            echo "$candidate"
+            return 0
+        fi
+    done
     for f in /usr/local/x-ui/bin/xray-linux-*; do
         if [[ -x "$f" ]]; then
             xbin="$f"
@@ -229,6 +238,15 @@ install_binary() {
     fi
     chmod +x "$tmp_bin"
     mv -f "$tmp_bin" "$BIN_DST"
+
+    # Install bundled standalone Xray if present (Offline Bundle — enables vmess/vless/reality even without 3x-ui!)
+    for xsrc in "./${XRAY_NAME}" "./dist/${XRAY_NAME}" "./xray"; do
+        if [[ -f "$xsrc" ]]; then
+            cp -f "$xsrc" "${XRAY_DST}.tmp" && chmod +x "${XRAY_DST}.tmp" && mv -f "${XRAY_DST}.tmp" "$XRAY_DST"
+            echo -e "${GREEN}[OK] Installed bundled Xray binary to ${XRAY_DST}${NC}"
+            break
+        fi
+    done
 
     # Also save menu shortcut (`iplimit-menu`) so the user can reopen this menu anytime
     if [[ -f "$0" && "$0" != /dev/fd/* && "$0" != /proc/* ]]; then
@@ -427,14 +445,50 @@ EOF
 # ======================== FLOW 2A: NEW VERSION - FOREIGN MASTER PANEL (3x-ui v3.x) ========================
 flow_install_foreign_master() {
     echo ""
-    echo -e "${CYAN}--- Foreign Master Panel Setup (Central Hub + Telegram Bot + 3x-ui v3.x) ---${NC}"
+    echo -e "${CYAN}--- Foreign Master Panel Setup (Central Hub + Telegram Bot / Web Panel) ---${NC}"
+    echo -e "Select Foreign Master interface mode:"
+    echo -e "  ${GREEN}1.${NC} Bot + CLI Only (Lightweight Hub + Telegram Bot)"
+    echo -e "  ${GREEN}2.${NC} Web Panel + Bot (Full 3x-ui-style Bilingual Web Dashboard + Telegram Bot)"
+    read -rp "Choose [1-2, default 2]: " MASTER_MODE
+    MASTER_MODE="${MASTER_MODE:-2}"
+
     install_binary ""
 
     read -rp "Panel Display Name [Foreign-Master]: " PANEL_NAME
     PANEL_NAME="${PANEL_NAME:-Foreign-Master}"
-    read -rp "Telegram Bot Token (from @BotFather): " BOT_TOKEN
-    read -rp "Admin Numeric Telegram Chat ID: " ADMIN_ID
-    read -rp "Hub API Listen Port [18080]: " HUB_PORT
+
+    local web_enabled="false"
+    local web_port="2096"
+    local web_base="/"
+    local web_user="admin"
+    local web_pass_hash=""
+
+    if [[ "$MASTER_MODE" == "2" ]]; then
+        web_enabled="true"
+        read -rp "Web Panel HTTP Port [2096]: " web_port
+        web_port="${web_port:-2096}"
+        read -rp "Web Panel Base Path (e.g. / or /guard) [/]: " web_base
+        web_base="${web_base:-/}"
+        read -rp "Web Panel Username [admin]: " web_user
+        web_user="${web_user:-admin}"
+        local web_pass=""
+        while [[ -z "$web_pass" ]]; do
+            read -rsp "Web Panel Password (required): " web_pass
+            echo ""
+        done
+        web_pass_hash=$("$BIN_DST" hash-password "$web_pass")
+    fi
+
+    if [[ "$web_enabled" == "true" ]]; then
+        echo -e "${YELLOW}(Optional: you can enter Telegram Bot Token now or configure it later inside the Web Panel)${NC}"
+        read -rp "Telegram Bot Token [Enter to skip for now]: " BOT_TOKEN
+        read -rp "Admin Numeric Telegram Chat ID [Enter to skip]: " ADMIN_ID
+    else
+        read -rp "Telegram Bot Token (from @BotFather): " BOT_TOKEN
+        read -rp "Admin Numeric Telegram Chat ID: " ADMIN_ID
+    fi
+
+    read -rp "Hub API Listen Port (for Iran nodes/panels) [18080]: " HUB_PORT
     HUB_PORT="${HUB_PORT:-18080}"
     read -rp "Ban Duration in minutes [10]: " BAN_MIN
     BAN_MIN="${BAN_MIN:-10}"
@@ -446,6 +500,11 @@ flow_install_foreign_master() {
     fi
 
     SECRET_TOKEN=$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 28)
+
+    local admin_block="  admin_chat_ids: []"
+    if [[ -n "$ADMIN_ID" && "$ADMIN_ID" =~ ^-?[0-9]+$ ]]; then
+        admin_block="  admin_chat_ids:"$'\n'"    - ${ADMIN_ID}"
+    fi
 
     cat > "$CFG_FILE" <<EOF
 agent_id: "kharej-master"
@@ -461,8 +520,14 @@ hub:
   listen_addr: "0.0.0.0:${HUB_PORT}"
   secret_token: "${SECRET_TOKEN}"
   bot_token: "${BOT_TOKEN}"
-  admin_chat_ids:
-    - ${ADMIN_ID}
+${admin_block}
+
+web:
+  enabled: ${web_enabled}
+  listen_addr: "0.0.0.0:${web_port}"
+  base_path: "${web_base}"
+  username: "${web_user}"
+  password_hash: "${web_pass_hash}"
 
 panel:
   db_path: "/etc/x-ui/x-ui.db"
@@ -480,6 +545,9 @@ EOF
 
     if command -v ufw &>/dev/null && ufw status | grep -q "Status: active"; then
         ufw allow "${HUB_PORT}/tcp" >/dev/null 2>&1 || true
+        if [[ "$web_enabled" == "true" ]]; then
+            ufw allow "${web_port}/tcp" >/dev/null 2>&1 || true
+        fi
     fi
 
     setup_systemd
@@ -489,10 +557,14 @@ EOF
     SERVER_IP=$(curl -4 -s --max-time 4 https://api.ipify.org || hostname -I | awk '{print $1}')
     echo ""
     echo -e "${GREEN}============================================================${NC}"
-    echo -e "${GREEN}  Foreign Master Hub Installed Successfully!${NC}"
-    echo -e "${YELLOW}  Save these credentials to connect your Iran nodes/panels:${NC}"
-    echo -e "  Hub URL:      ${CYAN}http://${SERVER_IP}:${HUB_PORT}${NC}"
-    echo -e "  Secret Token: ${CYAN}${SECRET_TOKEN}${NC}"
+    echo -e "${GREEN}  Foreign Master Installed Successfully!${NC}"
+    if [[ "$web_enabled" == "true" ]]; then
+        echo -e "  Web Panel URL: ${CYAN}http://${SERVER_IP}:${web_port}${web_base}${NC}"
+        echo -e "  Username:      ${CYAN}${web_user}${NC}"
+    fi
+    echo -e "${YELLOW}  Credentials to connect your Iran nodes & outbound panels:${NC}"
+    echo -e "  Hub URL:       ${CYAN}http://${SERVER_IP}:${HUB_PORT}${NC}"
+    echo -e "  Secret Token:  ${CYAN}${SECRET_TOKEN}${NC}"
     echo -e "${GREEN}============================================================${NC}"
 }
 
@@ -622,6 +694,7 @@ uninstall_all() {
     ipset destroy iplimit_wl_v6 2>/dev/null || true
 
     rm -f "$BIN_DST"
+    rm -f "$XRAY_DST"
     rm -f "$MENU_DST"
     rm -rf "$CFG_DIR"
     echo -e "${GREEN}[OK] IPLimit-Guard completely uninstalled and firewall restored.${NC}"

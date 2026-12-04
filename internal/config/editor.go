@@ -194,6 +194,79 @@ func buildEditItems(cfg *Config, state *RuntimeState) []editItem {
 				return true, nil
 			},
 		})
+
+		items = append(items, editItem{
+			label: "Web Panel Enabled",
+			value: func() string {
+				if cfg.Web.Enabled {
+					return fmt.Sprintf("YES (http://%s%s)", cfg.Web.ListenAddr, cfg.Web.BasePath)
+				}
+				return "NO"
+			},
+			apply: func(r *bufio.Reader) (bool, error) {
+				val := promptLine(r, "Enable Web Panel? [y/n]: ")
+				if strings.EqualFold(val, "y") || strings.EqualFold(val, "yes") {
+					cfg.Web.Enabled = true
+					if cfg.Web.PasswordHash == "" {
+						pwd := promptLine(r, "Set Web Panel Password: ")
+						if pwd != "" {
+							cfg.Web.PasswordHash = HashPassword(pwd)
+						}
+					}
+					return true, nil
+				}
+				if strings.EqualFold(val, "n") || strings.EqualFold(val, "no") {
+					cfg.Web.Enabled = false
+					return true, nil
+				}
+				return false, nil
+			},
+		})
+
+		items = append(items, editItem{
+			label: "Web Panel Listen Address",
+			value: func() string { return cfg.Web.ListenAddr },
+			apply: func(r *bufio.Reader) (bool, error) {
+				val := promptLine(r, fmt.Sprintf("New Web Panel Listen Address [%s]: ", cfg.Web.ListenAddr))
+				if val == "" {
+					return false, nil
+				}
+				cfg.Web.ListenAddr = val
+				return true, nil
+			},
+		})
+
+		items = append(items, editItem{
+			label: "Web Panel Base Path",
+			value: func() string { return cfg.Web.BasePath },
+			apply: func(r *bufio.Reader) (bool, error) {
+				val := promptLine(r, fmt.Sprintf("New Base Path (e.g. / or /guard) [%s]: ", cfg.Web.BasePath))
+				if val == "" {
+					return false, nil
+				}
+				cfg.Web.BasePath = NormalizeBasePath(val)
+				return true, nil
+			},
+		})
+
+		items = append(items, editItem{
+			label: "Web Panel Username / Password",
+			value: func() string { return cfg.Web.Username + " / ********" },
+			apply: func(r *bufio.Reader) (bool, error) {
+				u := promptLine(r, fmt.Sprintf("New Web Username [%s]: ", cfg.Web.Username))
+				p := promptLine(r, "New Web Password (Enter to keep current): ")
+				changed := false
+				if u != "" {
+					cfg.Web.Username = u
+					changed = true
+				}
+				if p != "" {
+					cfg.Web.PasswordHash = HashPassword(p)
+					changed = true
+				}
+				return changed, nil
+			},
+		})
 	} else {
 		// Remote Hub Client settings (Iran Panel / Iran Node connecting to Foreign Hub)
 		items = append(items, editItem{

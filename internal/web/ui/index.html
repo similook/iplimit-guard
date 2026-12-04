@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IPLimit-Guard Panel</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- Toast notification -->
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- Login View -->
+  <div id="login-view" class="login-wrap hidden">
+    <div class="login-card">
+      <div class="login-header">
+        <div class="brand-icon">🛡</div>
+        <div>
+          <h1>IPLimit-Guard</h1>
+          <p data-i18n="login_sub">پنل مدیریت مرکزی آی‌پی لیمیت</p>
+        </div>
+        <button id="login-lang-btn" class="btn btn-ghost btn-sm" type="button">EN</button>
+      </div>
+      <form id="login-form">
+        <div class="field">
+          <label data-i18n="username">نام کاربری</label>
+          <input id="login-user" type="text" autocomplete="username" required />
+        </div>
+        <div class="field">
+          <label data-i18n="password">رمز عبور</label>
+          <input id="login-pass" type="password" autocomplete="current-password" required />
+        </div>
+        <div id="login-err" class="alert-err hidden"></div>
+        <button class="btn btn-primary btn-full" type="submit" data-i18n="login_btn">ورود به پنل</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main App View -->
+  <div id="app-view" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <span class="brand-icon">🛡</span>
+        <div>
+          <div class="brand-title">IPLimit-Guard</div>
+          <div class="brand-sub">v2.0 Panel</div>
+        </div>
+      </div>
+      <nav class="nav-list">
+        <button class="nav-item active" data-tab="overview">
+          <span>📊</span><span data-i18n="nav_overview">داشبورد</span>
+        </button>
+        <button class="nav-item" data-tab="servers">
+          <span>🖥</span><span data-i18n="nav_servers">سرورها و پنل‌ها</span>
+        </button>
+        <button class="nav-item" data-tab="bans">
+          <span>🚫</span><span data-i18n="nav_bans">مسدودی‌ها و لیست سفید</span>
+        </button>
+        <button class="nav-item" data-tab="settings">
+          <span>⚙️</span><span data-i18n="nav_settings">تنظیمات و ربات</span>
+        </button>
+      </nav>
+      <div class="sidebar-footer">
+        <button id="lang-btn" class="btn btn-ghost btn-full" type="button">English / فارسی</button>
+        <button id="logout-btn" class="btn btn-danger-ghost btn-full" type="button" data-i18n="logout">خروج</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <h2 id="page-title" data-i18n="nav_overview">داشبورد</h2>
+        <div class="topbar-actions">
+          <span id="bot-badge" class="pill pill-muted">Bot</span>
+          <button id="refresh-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="refresh">بروزرسانی</button>
+        </div>
+      </header>
+
+      <!-- TAB 1: OVERVIEW -->
+      <section id="tab-overview" class="tab-panel">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label" data-i18n="kpi_servers">سرورهای آنلاین</div>
+            <div id="kpi-servers-val" class="kpi-value">0 / 0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label" data-i18n="kpi_users">کاربران آنلاین</div>
+            <div id="kpi-users-val" class="kpi-value">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label" data-i18n="kpi_bans">آی‌پی‌های مسدود فعال</div>
+            <div id="kpi-bans-val" class="kpi-value text-red">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label" data-i18n="kpi_policy">زمان مسدودی / سیاست</div>
+            <div id="kpi-policy-val" class="kpi-value text-sm">10m</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3 data-i18n="hub_conn_title">اطلاعات اتصال سرورهای ایران به این پنل</h3>
+          </div>
+          <div class="conn-grid">
+            <div class="conn-box">
+              <span class="conn-label" data-i18n="hub_url">آدرس هاب (Hub URL)</span>
+              <div class="conn-val-row">
+                <code id="ov-hub-url">-</code>
+                <button class="btn btn-ghost btn-xs copy-btn" data-copy="ov-hub-url" data-i18n="copy">کپی</button>
+              </div>
+            </div>
+            <div class="conn-box">
+              <span class="conn-label" data-i18n="secret_token">توکن امنیتی (Secret Token)</span>
+              <div class="conn-val-row">
+                <code id="ov-secret" data-raw="">********</code>
+                <button id="toggle-secret-btn" class="btn btn-ghost btn-xs" type="button" data-i18n="show">نمایش</button>
+                <button class="btn btn-ghost btn-xs copy-btn" data-copy="ov-secret" data-i18n="copy">کپی</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h3 data-i18n="recent_violations">گزارش تخلف‌های اخیر</h3>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="col_time">زمان</th>
+                  <th data-i18n="col_panel">پنل</th>
+                  <th data-i18n="col_user">نام کانفیگ / UID</th>
+                  <th data-i18n="col_limit">سقف / متصل</th>
+                  <th data-i18n="col_banned_ips">آی‌پی‌های مسدودشده</th>
+                  <th data-i18n="col_action">عملیات</th>
+                </tr>
+              </thead>
+              <tbody id="violations-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: SERVERS -->
+      <section id="tab-servers" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <h3 data-i18n="servers_list">لیست سرورها و پنل‌های متصل</h3>
+            <button id="open-add-server-btn" class="btn btn-primary btn-sm" type="button" data-i18n="add_server">+ افزودن سرور جدید</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="col_status">وضعیت</th>
+                  <th data-i18n="col_name">نام و شناسه</th>
+                  <th data-i18n="col_type">نوع / گروه</th>
+                  <th data-i18n="col_xray">پنل / Xray API</th>
+                  <th data-i18n="col_online_bans">آنلاین / مسدود</th>
+                  <th data-i18n="col_overrides">تنظیمات اختصاصی</th>
+                  <th data-i18n="col_action">عملیات</th>
+                </tr>
+              </thead>
+              <tbody id="servers-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: BANS & WHITELIST -->
+      <section id="tab-bans" class="tab-panel hidden">
+        <div class="card">
+          <div class="card-head">
+            <h3 data-i18n="active_bans">آی‌پی‌های در حال حاضر مسدود</h3>
+            <button id="unban-all-btn" class="btn btn-danger btn-sm" type="button" data-i18n="unban_all">آزادسازی همه</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="col_ip">آی‌پی</th>
+                  <th data-i18n="col_panel">پنل</th>
+                  <th data-i18n="col_user">کاربر / UID</th>
+                  <th data-i18n="col_remaining">زمان باقی‌مانده</th>
+                  <th data-i18n="col_action">عملیات</th>
+                </tr>
+              </thead>
+              <tbody id="bans-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head"><h3 data-i18n="manual_ban_title">مسدودسازی دستی آی‌پی</h3></div>
+            <form id="manual-ban-form" class="form-stack">
+              <div class="field">
+                <label data-i18n="col_ip">آی‌پی</label>
+                <input id="mban-ip" type="text" placeholder="5.200.10.20" required />
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label data-i18n="target_group">گروه هدف (* = همه)</label>
+                  <input id="mban-group" type="text" value="*" />
+                </div>
+                <div class="field">
+                  <label data-i18n="ban_minutes">مدت (دقیقه)</label>
+                  <input id="mban-mins" type="number" min="1" max="10080" value="10" />
+                </div>
+              </div>
+              <div class="field">
+                <label data-i18n="reason">دلیل (اختیاری)</label>
+                <input id="mban-reason" type="text" placeholder="Manual ban" />
+              </div>
+              <button class="btn btn-danger" type="submit" data-i18n="ban_btn">مسدود کردن</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3 data-i18n="whitelist_title">لیست سفید (Whitelist)</h3></div>
+            <form id="wl-add-form" class="inline-form">
+              <input id="wl-ip-input" type="text" placeholder="1.2.3.4 or 1.2.3.0/24" required />
+              <button class="btn btn-primary btn-sm" type="submit" data-i18n="add">افزودن</button>
+            </form>
+            <div class="wl-section">
+              <div class="sub-label" data-i18n="wl_manual">لیست سفید دستی:</div>
+              <div id="wl-manual-list" class="chip-list"></div>
+            </div>
+            <div class="wl-section">
+              <div class="sub-label" data-i18n="wl_auto">آی‌پی‌های تانل و سرور محافظت‌شده خودکار:</div>
+              <div id="wl-auto-list" class="chip-list"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: SETTINGS & BOT -->
+      <section id="tab-settings" class="tab-panel hidden">
+        <form id="settings-form" class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h3 data-i18n="tg_settings">تنظیمات ربات تلگرام</h3>
+              <button id="test-bot-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="test_bot">تست ارسال پیام</button>
+            </div>
+            <div class="form-stack">
+              <div class="field">
+                <label data-i18n="bot_token">توکن ربات تلگرام (@BotFather)</label>
+                <input id="set-bot-token" type="text" placeholder="123456:ABCDEF..." />
+              </div>
+              <div class="field">
+                <label data-i18n="admin_ids">آیدی عددی ادمین‌ها (با کاما جدا کنید)</label>
+                <input id="set-admin-ids" type="text" placeholder="123456789,987654321" />
+              </div>
+              <div class="field">
+                <label data-i18n="bot_proxy">پروکسی / لینک کانفیگ ربات (اختیاری)</label>
+                <input id="set-bot-proxy" type="text" placeholder="vmess:// or vless:// or empty for direct" />
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h3 data-i18n="global_rules">تنظیمات کلی آی‌پی لیمیت و پنل</h3></div>
+            <div class="form-stack">
+              <div class="field-row">
+                <div class="field">
+                  <label data-i18n="ban_minutes">مدت مسدودی (دقیقه)</label>
+                  <input id="set-ban-mins" type="number" min="1" max="10080" />
+                </div>
+                <div class="field">
+                  <label data-i18n="scan_interval">بازه تست (ثانیه)</label>
+                  <input id="set-scan-sec" type="number" min="5" max="600" />
+                </div>
+              </div>
+              <div class="field-row">
+                <div class="field">
+                  <label data-i18n="default_limit">سقف پیش‌فرض پنل (0 = از سنایی)</label>
+                  <input id="set-def-limit" type="number" min="0" max="100" />
+                </div>
+                <div class="field">
+                  <label data-i18n="strategy">سیاست انتخاب آی‌پی</label>
+                  <select id="set-strategy">
+                    <option value="ban_newest" data-i18n="strat_newest">بن آی‌پی جدیدتر (حفظ نفر اول)</option>
+                    <option value="ban_oldest" data-i18n="strat_oldest">بن آی‌پی قدیمی‌تر (حفظ نت جدید)</option>
+                  </select>
+                </div>
+              </div>
+              <hr class="divider" />
+              <div class="field-row">
+                <div class="field">
+                  <label data-i18n="web_user">نام کاربری پنل وب</label>
+                  <input id="set-web-user" type="text" />
+                </div>
+                <div class="field">
+                  <label data-i18n="web_pass">رمز عبور جدید (خالی = بدون تغییر)</label>
+                  <input id="set-web-pass" type="password" autocomplete="new-password" />
+                </div>
+              </div>
+              <button class="btn btn-primary" type="submit" data-i18n="save_settings">ذخیره تمام تنظیمات</button>
+            </div>
+          </div>
+        </form>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal: Add Server -->
+  <div id="modal-add-server" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h3 data-i18n="add_server_title">تعریف سرور جدید</h3>
+        <button class="btn btn-ghost btn-xs close-modal" type="button">✕</button>
+      </div>
+      <form id="add-server-form" class="form-stack">
+        <div class="field">
+          <label data-i18n="server_name">نام سرور (مثلاً Iran-1 یا Iran-v1)</label>
+          <input id="add-srv-name" type="text" required />
+        </div>
+        <div class="field">
+          <label data-i18n="server_type">نوع سرور</label>
+          <select id="add-srv-type">
+            <option value="iran-outbound" data-i18n="type_outbound">پنل اوت‌باند ایران (سنایی v2.x)</option>
+            <option value="iran-node" data-i18n="type_node">نود تانل ایران بدون پنل (متصل به پنل مادر v3.x)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label data-i18n="notes">توضیحات (اختیاری)</label>
+          <input id="add-srv-notes" type="text" />
+        </div>
+        <button class="btn btn-primary" type="submit" data-i18n="create_server">ثبت و دریافت اطلاعات اتصال</button>
+      </form>
+      <div id="add-srv-result" class="result-box hidden">
+        <p data-i18n="connect_hint">روی سرور جدید اسکریپت را اجرا کنید و این مشخصات را وارد نمایید:</p>
+        <pre id="add-srv-cmd"></pre>
+        <button class="btn btn-ghost btn-sm copy-btn" data-copy="add-srv-cmd" data-i18n="copy">کپی</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Edit Server Overrides -->
+  <div id="modal-edit-server" class="modal hidden">
+    <div class="modal-card">
+      <div class="card-head">
+        <h3 data-i18n="edit_server_title">تنظیمات اختصاصی سرور</h3>
+        <button class="btn btn-ghost btn-xs close-modal" type="button">✕</button>
+      </div>
+      <form id="edit-server-form" class="form-stack">
+        <input id="esrv-id" type="hidden" />
+        <div class="field">
+          <label data-i18n="server_name">نام نمایشی</label>
+          <input id="esrv-name" type="text" />
+        </div>
+        <div class="field">
+          <label data-i18n="default_limit">سقف پیش‌فرض آی‌پی (0 = از سنایی)</label>
+          <input id="esrv-limit" type="number" min="0" max="100" value="0" />
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label data-i18n="ban_minutes">مدت مسدودی اختصاصی (0 = عمومی)</label>
+            <input id="esrv-ban" type="number" min="0" max="10080" value="0" />
+          </div>
+          <div class="field">
+            <label data-i18n="scan_interval">بازه تست اختصاصی (0 = عمومی)</label>
+            <input id="esrv-scan" type="number" min="0" max="600" value="0" />
+          </div>
+        </div>
+        <button class="btn btn-primary" type="submit" data-i18n="save">ذخیره</button>
+      </form>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

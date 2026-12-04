@@ -23,9 +23,10 @@ import (
 	"iplimit-guard/internal/models"
 	xrayproxy "iplimit-guard/internal/proxy"
 	"iplimit-guard/internal/sanaei"
+	"iplimit-guard/internal/web"
 )
 
-const version = "1.1.2"
+const version = "2.0.0"
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -40,6 +41,12 @@ func main() {
 		runDaemon(os.Args[2:])
 	case "edit":
 		runEdit(os.Args[2:])
+	case "hash-password":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: iplimit-guard hash-password <password>")
+			os.Exit(1)
+		}
+		fmt.Println(config.HashPassword(os.Args[2]))
 	case "enable-online-stats":
 		runEnableOnlineStats(os.Args[2:])
 	case "check":
@@ -227,6 +234,11 @@ func runDaemon(args []string) {
 	if port := extractPort(cfg.Hub.ListenAddr); port > 0 {
 		exemptPorts = append(exemptPorts, port)
 	}
+	if cfg.Web.Enabled {
+		if port := extractPort(cfg.Web.ListenAddr); port > 0 {
+			exemptPorts = append(exemptPorts, port)
+		}
+	}
 	if host, port := extractURLHostPort(cfg.HubConn.HubURL); host != "" {
 		if ip := net.ParseIP(host); ip != nil {
 			initialProtected = append(initialProtected, ip.String())
@@ -335,12 +347,13 @@ func runDaemon(args []string) {
 		hubSrv = hub.NewServer(cfg.Hub.ListenAddr, cfg.Hub.SecretToken, state)
 		hubSrv.SetLocalCommandHook(executeLocalCommand)
 
-		if cfg.Hub.BotToken != "" {
-			var bErr error
-			tgBot, bErr = bot.NewBot(cfg.Hub.BotToken, cfg.Hub.AdminChatIDs, cfg.Hub.BotProxyURL, hubSrv, state)
-			if bErr != nil {
-				log.Fatalf("[FATAL] Telegram Bot init error: %v", bErr)
-			}
+		var bErr error
+		tgBot, bErr = bot.NewBot(cfg.Hub.BotToken, cfg.Hub.AdminChatIDs, cfg.Hub.BotProxyURL, hubSrv, state)
+		if bErr != nil {
+			log.Printf("[WARN] Telegram Bot init warning (can be fixed in Web Panel): %v", bErr)
+			tgBot, _ = bot.NewBot("", cfg.Hub.AdminChatIDs, "", hubSrv, state)
+		}
+		if tgBot != nil {
 			tgBot.SetLocalUnbanHook(func(ips []string, all bool) {
 				if engine != nil {
 					if all {
@@ -359,6 +372,24 @@ func runDaemon(args []string) {
 				log.Fatalf("[FATAL] Hub HTTP server failed: %v", sErr)
 			}
 		}()
+
+		if cfg.Web.Enabled {
+			webSrv := web.NewServer(*cfgPath, cfg, state, hubSrv, tgBot)
+			webSrv.SetLocalUnbanHook(func(ips []string, all bool) {
+				if engine != nil {
+					if all {
+						engine.ClearAllBans()
+					} else {
+						engine.ClearBans(ips)
+					}
+				}
+			})
+			go func() {
+				if wErr := webSrv.Start(ctx); wErr != nil {
+					log.Fatalf("[FATAL] Web Panel server failed: %v", wErr)
+				}
+			}()
+		}
 	}
 
 	var hubCli *hub.Client
@@ -438,15 +469,12 @@ func runDaemon(args []string) {
 			defer xrayCli.Close()
 			logTailer := sanaei.NewAccessLogTailer(cfg.Panel.AccessLogPath)
 
-			interval := time.Duration(cfg.Panel.ScanIntervalSec) * time.Second
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
-
-			scanOnce := func() {
+			currentIntervalSec := cfg.Panel.ScanIntervalSec
+			scanOnce := func() int {
 				clients, autoAPIAddr, dbProtIPs, panelVer, err := dbReader.LoadSnapshot()
 				if err != nil {
 					log.Printf("[Panel] DB read warning: %v", err)
-					return
+					return currentIntervalSec
 				}
 				lastPanelVer.Store(panelVer)
 
@@ -466,6 +494,12 @@ func runDaemon(args []string) {
 					enforcer.AddProtectedIPs(dbProtIPs)
 				}
 
+				nextInterval := cfg.Panel.ScanIntervalSec
+				if scanOv, ok := dyn.PanelScanInterval[cfg.AgentID]; ok && scanOv >= 5 {
+					nextInterval = scanOv
+				}
+				currentIntervalSec = nextInterval
+
 				apiAddr := cfg.Panel.XrayAPIServer
 				if apiAddr == "" {
 					apiAddr = autoAPIAddr
@@ -481,7 +515,7 @@ func runDaemon(args []string) {
 						observed = logObs
 					} else {
 						log.Printf("[Panel] Xray Stats API (%s) unavailable: %v", apiAddr, apiErr)
-						return
+						return nextInterval
 					}
 				}
 
@@ -491,6 +525,10 @@ func runDaemon(args []string) {
 				if panelOverride, ok := dyn.PanelDefaultLimitIP[cfg.AgentID]; ok && panelOverride > 0 {
 					defLimit = panelOverride
 				}
+				banMins := dyn.BanMinutes
+				if banOv, ok := dyn.PanelBanMinutes[cfg.AgentID]; ok && banOv > 0 {
+					banMins = banOv
+				}
 
 				allow := limiter.NewAllowlist(mergedProt...)
 				violations := engine.Evaluate(limiter.EvaluateParams{
@@ -498,7 +536,7 @@ func runDaemon(args []string) {
 					Observed:          observed,
 					Clients:           clients,
 					DefaultLimitIP:    defLimit,
-					BanMinutes:        dyn.BanMinutes,
+					BanMinutes:        banMins,
 					SelectionStrategy: dyn.SelectionStrategy,
 					Allowlist:         allow,
 				})
@@ -525,15 +563,22 @@ func runDaemon(args []string) {
 						}(ev, localApplied)
 					}
 				}
+				return nextInterval
 			}
 
-			scanOnce()
+			waitSec := scanOnce()
+			timer := time.NewTimer(time.Duration(waitSec) * time.Second)
+			defer timer.Stop()
 			for {
 				select {
 				case <-ctx.Done():
 					return
-				case <-ticker.C:
-					scanOnce()
+				case <-timer.C:
+					waitSec = scanOnce()
+					if waitSec < 5 {
+						waitSec = 60
+					}
+					timer.Reset(time.Duration(waitSec) * time.Second)
 				}
 			}
 		}()

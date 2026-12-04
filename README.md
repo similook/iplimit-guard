@@ -26,8 +26,8 @@ Built-in IP limiting in 3x-ui relies on **Fail2Ban** (Python) and host-local `ip
 - **O(1) Kernel Blocking (`ipset` + `iptables -t raw PREROUTING`):** Drops offending TCP & UDP packets before `conntrack` with zero CPU spike, and terminates existing sockets immediately via `ss -K` and `conntrack -D`. Works identically for local Xray inbounds, userspace tunnels (Backhaul, Rathole, HAProxy, Gost), and kernel NAT/GRE tunnels.
 - **Timed Ban → Auto Reset → Re-Test Cycle:** Bans excess IPs for a configurable duration (default **10 minutes**) using native kernel `ipset timeout`. When the timer expires, the kernel automatically releases the IP; if the excess device reconnects while the allowed slot is still active, it is immediately re-detected, re-banned, and reported again.
 - **Ironclad Tunnel & Admin Protection:** Automatically extracts and whitelists all outbound server IPs from Xray configs, Hub/Node IPs, loopback/private CIDRs, official Cloudflare IPv4/IPv6 ranges, and SSH/Panel/Tunnel ports so your tunnel or SSH can never be locked out.
-- **Multi-Panel Unified Telegram Bot:** Connect any number of old (`v2.x`) and new (`v3.x`) panels + Iran tunnel nodes to **one single Telegram Bot** over outbound-only HTTP Long-Polling (zero open ports needed on Iran servers, <50ms command delivery).
-- **Native Share-Link Proxy Support:** Paste any standard `vmess://`, `vless://` (TCP, WS, HTTP-obfs, TLS, Vision, Reality), `trojan://`, `socks5://`, or `http://` link directly into the installer to route both GitHub downloads and Telegram Bot traffic from restricted networks.
+- **Multi-Panel Unified Telegram Bot & Built-in Bilingual Web Panel (v2.0):** On your Foreign Master server, choose between **Bot + CLI Only** or the full **3x-ui-style Bilingual Web Dashboard (FA/EN)** with Username/Password login to register servers, view live online counts, manage bans/whitelists, override per-server limits, and configure/test your Telegram Bot directly from your browser.
+- **Native Share-Link Proxy + Offline Xray Bundles (amd64 & arm64):** Paste any standard `vmess://`, `vless://` (TCP, WS, HTTP-obfs, TLS, Vision, Reality), `trojan://`, `socks5://`, or `http://` link directly into the installer. For restricted servers with **no international internet and no 3x-ui installed**, grab the ready-made **Offline Bundle** (`iplimit-guard-offline-amd64.tar.gz` or `arm64.tar.gz`) from [GitHub Releases](https://github.com/similook/iplimit-guard/releases) — it includes the official `Xray-core` binary (`/usr/local/bin/iplimit-xray`) inside!
 
 ---
 
@@ -72,10 +72,19 @@ bash <(curl -Ls https://raw.githubusercontent.com/similook/iplimit-guard/main/sc
 ```
 
 ### One-Line Complete Uninstall
-Removes the `systemd` service, binary, `/etc/iplimit-guard`, `iptables -t raw` chain, and all `ipset` tables cleanly:
+Removes the `systemd` service, binary, bundled `iplimit-xray`, `/etc/iplimit-guard`, `iptables -t raw` chain, and all `ipset` tables cleanly:
 ```bash
 bash <(curl -Ls https://raw.githubusercontent.com/similook/iplimit-guard/main/scripts/install.sh) uninstall
 ```
+
+### Offline Install (Servers Without International Internet & Without 3x-ui)
+Download `iplimit-guard-offline-amd64.tar.gz` (or `arm64.tar.gz`) from [GitHub Releases](https://github.com/similook/iplimit-guard/releases), upload it to your server via SCP/WinSCP, and run:
+```bash
+tar -xzf iplimit-guard-offline-amd64.tar.gz
+cd iplimit-guard-offline
+sudo bash install.sh
+```
+The script automatically installs both `iplimit-guard` and the bundled `Xray-core` binary (`/usr/local/bin/iplimit-xray`) completely offline, allowing any pasted `vmess://` / `vless://` / `trojan://` / `reality` link to work immediately even if 3x-ui is not installed on that server.
 
 ---
 
@@ -102,7 +111,7 @@ Choose your server architecture:
   - Choose **Standalone Bot** (runs the bot directly on this server — ideal for quick testing or single-server deployments) or **Connect to an existing Central Hub** (reports to your Foreign Master Bot).
   - Automatically enables `statsUserOnline` in `/etc/x-ui/x-ui.db` (creating a backup first) while keeping `access: "none"`.
 - **`2. New Version (3x-ui v3.x)`**
-  - **`1. Foreign Master Panel`**: Installs the Central Hub API + Telegram Bot + v3.x panel monitor, and prints your `Hub URL` and `Secret Token`.
+  - **`1. Foreign Master Panel`**: Choose between **`1. Bot + CLI Only`** or **`2. Web Panel + Bot`** (prompts for HTTP Port, Base Path, Username, Password), installs the Central Hub API + Telegram Bot + optional v3.x panel monitor, and prints your `Web Panel URL`, `Hub URL`, and `Secret Token`.
   - **`2. Iran Node`**: Installs the lightweight kernel `ipset` enforcer on your Iran tunnel servers (`v1`, `v2`, ...) and links them to your Foreign Master Panel (`target_group: "kharej-cluster"`).
 
 ### 2. Edit Settings

@@ -1,4 +1,4 @@
-name: Build & Release Linux Binaries
+name: Build & Release Linux Binaries + Offline Xray Bundles
 
 on:
   push:
@@ -26,10 +26,36 @@ jobs:
 
       - name: Build Static Linux Binaries
         run: |
-          mkdir -p dist
+          mkdir -p dist dist/offline .tmp-xray
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/iplimit-guard-linux-amd64 ./cmd/iplimit-guard
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/iplimit-guard-linux-arm64 ./cmd/iplimit-guard
           cp scripts/install.sh dist/install.sh
+          chmod +x dist/install.sh
+
+      - name: Package Offline Bundles (with bundled Xray-core for restricted servers)
+        run: |
+          XRAY_VER=$(curl -fsSL https://api.github.com/repos/XTLS/Xray-core/releases/latest | grep -Po '"tag_name":\s*"\K[^"]+' | head -n1)
+          echo "Bundling Xray-core ${XRAY_VER}"
+
+          # amd64 offline bundle
+          curl -fL "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VER}/Xray-linux-64.zip" -o .tmp-xray/xray-amd64.zip
+          mkdir -p .tmp-xray/pkg-amd64/iplimit-guard-offline
+          unzip -q -o .tmp-xray/xray-amd64.zip xray -d .tmp-xray/pkg-amd64/iplimit-guard-offline/
+          mv .tmp-xray/pkg-amd64/iplimit-guard-offline/xray .tmp-xray/pkg-amd64/iplimit-guard-offline/iplimit-xray-linux-amd64
+          cp dist/iplimit-guard-linux-amd64 .tmp-xray/pkg-amd64/iplimit-guard-offline/
+          cp dist/install.sh .tmp-xray/pkg-amd64/iplimit-guard-offline/
+          chmod +x .tmp-xray/pkg-amd64/iplimit-guard-offline/*
+          tar -czf dist/offline/iplimit-guard-offline-amd64.tar.gz -C .tmp-xray/pkg-amd64 iplimit-guard-offline
+
+          # arm64 offline bundle
+          curl -fL "https://github.com/XTLS/Xray-core/releases/download/${XRAY_VER}/Xray-linux-arm64-v8a.zip" -o .tmp-xray/xray-arm64.zip
+          mkdir -p .tmp-xray/pkg-arm64/iplimit-guard-offline
+          unzip -q -o .tmp-xray/xray-arm64.zip xray -d .tmp-xray/pkg-arm64/iplimit-guard-offline/
+          mv .tmp-xray/pkg-arm64/iplimit-guard-offline/xray .tmp-xray/pkg-arm64/iplimit-guard-offline/iplimit-xray-linux-arm64
+          cp dist/iplimit-guard-linux-arm64 .tmp-xray/pkg-arm64/iplimit-guard-offline/
+          cp dist/install.sh .tmp-xray/pkg-arm64/iplimit-guard-offline/
+          chmod +x .tmp-xray/pkg-arm64/iplimit-guard-offline/*
+          tar -czf dist/offline/iplimit-guard-offline-arm64.tar.gz -C .tmp-xray/pkg-arm64 iplimit-guard-offline
 
       - name: Upload Release Assets
         if: startsWith(github.ref, 'refs/tags/')
@@ -39,3 +65,5 @@ jobs:
             dist/iplimit-guard-linux-amd64
             dist/iplimit-guard-linux-arm64
             dist/install.sh
+            dist/offline/iplimit-guard-offline-amd64.tar.gz
+            dist/offline/iplimit-guard-offline-arm64.tar.gz

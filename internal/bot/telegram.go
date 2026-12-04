@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"iplimit-guard/internal/config"
@@ -20,6 +21,7 @@ import (
 
 // Bot manages the Central Multi-Panel Persian Telegram Bot.
 type Bot struct {
+	mu         sync.RWMutex
 	token      string
 	admins     map[int64]struct{}
 	adminSlice []int64
@@ -57,21 +59,70 @@ func NewBot(token string, adminIDs []int64, proxyURL string, hubSrv *hub.Server,
 }
 
 func (b *Bot) SetLocalUnbanHook(fn func(ips []string, all bool)) {
+	b.mu.Lock()
 	b.onUnban = fn
+	b.mu.Unlock()
+}
+
+// UpdateCredentials hot-reloads Bot Token, Admin Chat IDs, and Proxy URL live from the Web Panel.
+func (b *Bot) UpdateCredentials(token string, adminIDs []int64, proxyURL string) error {
+	pollCli, err := hub.BuildHTTPClient(proxyURL, 40*time.Second)
+	if err != nil {
+		return err
+	}
+	sendCli, err := hub.BuildHTTPClient(proxyURL, 15*time.Second)
+	if err != nil {
+		return err
+	}
+	admMap := make(map[int64]struct{}, len(adminIDs))
+	for _, id := range adminIDs {
+		if id != 0 {
+			admMap[id] = struct{}{}
+		}
+	}
+	b.mu.Lock()
+	b.token = strings.TrimSpace(token)
+	b.admins = admMap
+	b.adminSlice = append([]int64{}, adminIDs...)
+	b.httpPoll = pollCli
+	b.httpSend = sendCli
+	b.mu.Unlock()
+	return nil
+}
+
+// SendTestMessage verifies connection and sends a Persian/English confirmation message to all admins.
+func (b *Bot) SendTestMessage(ctx context.Context) (string, error) {
+	botUser, err := b.CheckConnection(ctx)
+	if err != nil {
+		return "", err
+	}
+	b.mu.RLock()
+	admins := append([]int64{}, b.adminSlice...)
+	b.mu.RUnlock()
+	msg := "✅ <b>تست اتصال ربات تلگرام از پنل وب موفق بود!</b>\n🤖 ربات: <code>" + html.EscapeString(botUser) + "</code>"
+	for _, id := range admins {
+		_ = b.sendMessage(ctx, id, msg, nil)
+	}
+	return botUser, nil
 }
 
 // CheckConnection verifies that the Bot can reach api.telegram.org (including over a vmess:// or vless:// link)
 // and returns the bot's @username.
 func (b *Bot) CheckConnection(ctx context.Context) (string, error) {
-	if b.token == "" {
+	b.mu.RLock()
+	tok := b.token
+	cli := b.httpSend
+	b.mu.RUnlock()
+
+	if tok == "" {
 		return "", fmt.Errorf("bot_token is empty")
 	}
-	u := fmt.Sprintf("https://api.telegram.org/bot%s/getMe", b.token)
+	u := fmt.Sprintf("https://api.telegram.org/bot%s/getMe", tok)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return "", err
 	}
-	resp, err := b.httpSend.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -135,13 +186,9 @@ type inlineMarkup struct {
 	InlineKeyboard [][]inlineButton `json:"inline_keyboard"`
 }
 
-// Run starts Telegram getUpdates Long-Polling.
+// Run starts Telegram getUpdates Long-Polling (waits cleanly if token is configured later via Web Panel).
 func (b *Bot) Run(ctx context.Context) {
-	if b.token == "" {
-		log.Printf("[TelegramBot] No bot_token configured; Telegram alerts disabled")
-		return
-	}
-	log.Printf("[TelegramBot] Started multi-panel Telegram bot (authorized admins: %v)", b.adminSlice)
+	log.Printf("[TelegramBot] Bot loop started (ready for alerts & commands)")
 
 	var offset int64 = 0
 	for {
@@ -149,6 +196,18 @@ func (b *Bot) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		default:
+		}
+
+		b.mu.RLock()
+		hasToken := b.token != ""
+		b.mu.RUnlock()
+		if !hasToken {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+				continue
+			}
 		}
 
 		updates, err := b.getUpdates(ctx, offset)
@@ -176,7 +235,12 @@ func (b *Bot) Run(ctx context.Context) {
 
 // NotifyViolation sends a rich Persian violation report to all configured AdminChatIDs.
 func (b *Bot) NotifyViolation(ev models.ViolationEvent) {
-	if b.token == "" || len(b.adminSlice) == 0 {
+	b.mu.RLock()
+	tok := b.token
+	admins := append([]int64{}, b.adminSlice...)
+	b.mu.RUnlock()
+
+	if tok == "" || len(admins) == 0 {
 		return
 	}
 
@@ -237,12 +301,14 @@ func (b *Bot) NotifyViolation(ev models.ViolationEvent) {
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 
-	for _, chatID := range b.adminSlice {
+	for _, chatID := range admins {
 		_ = b.sendMessage(ctx, chatID, text, markup)
 	}
 }
 
 func (b *Bot) isAuthorized(chatID, userID int64) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
 	if _, ok := b.admins[chatID]; ok {
 		return true
 	}
@@ -666,12 +732,17 @@ func (b *Bot) backMarkup() *inlineMarkup {
 }
 
 func (b *Bot) getUpdates(ctx context.Context, offset int64) ([]tgUpdate, error) {
-	u := fmt.Sprintf("https://api.telegram.org/bot%s/getUpdates?timeout=25&offset=%d", b.token, offset)
+	b.mu.RLock()
+	tok := b.token
+	cli := b.httpPoll
+	b.mu.RUnlock()
+
+	u := fmt.Sprintf("https://api.telegram.org/bot%s/getUpdates?timeout=25&offset=%d", tok, offset)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := b.httpPoll.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -689,6 +760,13 @@ func (b *Bot) getUpdates(ctx context.Context, offset int64) ([]tgUpdate, error) 
 }
 
 func (b *Bot) sendMessage(ctx context.Context, chatID int64, htmlText string, markup *inlineMarkup) error {
+	b.mu.RLock()
+	tok := b.token
+	cli := b.httpSend
+	b.mu.RUnlock()
+	if tok == "" {
+		return nil
+	}
 	payload := map[string]any{
 		"chat_id":                  chatID,
 		"text":                     htmlText,
@@ -699,13 +777,13 @@ func (b *Bot) sendMessage(ctx context.Context, chatID int64, htmlText string, ma
 		payload["reply_markup"] = markup
 	}
 	body, _ := json.Marshal(payload)
-	u := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", b.token)
+	u := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", tok)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.httpSend.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
 		return err
 	}
@@ -718,6 +796,13 @@ func (b *Bot) sendMessage(ctx context.Context, chatID int64, htmlText string, ma
 }
 
 func (b *Bot) answerCallback(ctx context.Context, callbackID, text string) error {
+	b.mu.RLock()
+	tok := b.token
+	cli := b.httpSend
+	b.mu.RUnlock()
+	if tok == "" {
+		return nil
+	}
 	payload := map[string]any{
 		"callback_query_id": callbackID,
 	}
@@ -725,13 +810,13 @@ func (b *Bot) answerCallback(ctx context.Context, callbackID, text string) error
 		payload["text"] = text
 	}
 	body, _ := json.Marshal(payload)
-	u := fmt.Sprintf("https://api.telegram.org/bot%s/answerCallbackQuery", b.token)
+	u := fmt.Sprintf("https://api.telegram.org/bot%s/answerCallbackQuery", tok)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.httpSend.Do(req)
+	resp, err := cli.Do(req)
 	if err != nil {
 		return err
 	}
