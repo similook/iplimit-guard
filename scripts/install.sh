@@ -276,7 +276,7 @@ enable_xui_online_stats() {
         out=$("$BIN_DST" enable-online-stats -db "/etc/x-ui/x-ui.db" || true)
         echo "$out"
         if [[ "$out" == *"backup saved"* ]]; then
-            read -rp "Restart x-ui now to apply the change? [Y/n]: " do_restart
+            read -erp "Restart x-ui now to apply the change? [Y/n]: " do_restart
             do_restart="${do_restart:-Y}"
             if [[ "$do_restart" == "y" || "$do_restart" == "Y" ]]; then
                 systemctl restart x-ui || x-ui restart || true
@@ -321,7 +321,7 @@ flow_install_outbound() {
     echo -e "${YELLOW}Can this server connect to GitHub directly?${NC}"
     echo -e "  - If YES: just press ${BOLD}Enter${NC}"
     echo -e "  - If NO:  paste a config link (${CYAN}vmess://, vless://, trojan://, socks5://${NC}) for free internet (GitHub & Telegram)"
-    read -rp "Config link [Enter = direct GitHub]: " FREE_NET_LINK
+    read -erp "Config link [Enter = direct GitHub]: " FREE_NET_LINK
 
     install_firewall_deps
     install_binary "$FREE_NET_LINK"
@@ -330,15 +330,15 @@ flow_install_outbound() {
     echo -e "${CYAN}How should this Outbound panel report to Telegram?${NC}"
     echo -e "  ${GREEN}1.${NC} Standalone Bot on this server (Great for single server / testing)"
     echo -e "  ${GREEN}2.${NC} Connect to an existing Central Hub (Multi-Panel Foreign Bot)"
-    read -rp "Choose [1-2, default 1]: " OUT_MODE
+    read -erp "Choose [1-2, default 1]: " OUT_MODE
     OUT_MODE="${OUT_MODE:-1}"
 
-    read -rp "Panel Display Name (shown in Telegram) [Iran-Panel-1]: " PANEL_NAME
+    read -erp "Panel Display Name (shown in Telegram) [Iran-Panel-1]: " PANEL_NAME
     PANEL_NAME="${PANEL_NAME:-Iran-Panel-1}"
     AGENT_ID=$(sanitize_id "$PANEL_NAME")
     [[ -z "$AGENT_ID" ]] && AGENT_ID="iran-panel-1"
 
-    read -rp "Ban Duration in minutes [10]: " BAN_MIN
+    read -erp "Ban Duration in minutes [10]: " BAN_MIN
     BAN_MIN="${BAN_MIN:-10}"
 
     XUI_PORT=$(detect_xui_panel_port)
@@ -350,12 +350,12 @@ flow_install_outbound() {
     enable_xui_online_stats
 
     if [[ "$OUT_MODE" == "1" ]]; then
-        read -rp "Telegram Bot Token (from @BotFather): " BOT_TOKEN
-        read -rp "Admin Numeric Telegram Chat ID: " ADMIN_ID
+        read -erp "Telegram Bot Token (from @BotFather): " BOT_TOKEN
+        read -erp "Admin Numeric Telegram Chat ID: " ADMIN_ID
         local bot_proxy="$FREE_NET_LINK"
         if [[ -z "$bot_proxy" ]]; then
             echo -e "${YELLOW}Telegram is filtered in Iran. Paste a config link (vmess:// / vless:// / trojan:// / socks5://) for Telegram:${NC}"
-            read -rp "Telegram proxy config link [Enter = direct]: " bot_proxy
+            read -erp "Telegram proxy config link [Enter = direct]: " bot_proxy
         fi
         SECRET_TOKEN=$(head -c 24 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 28)
 
@@ -397,8 +397,8 @@ ${EXEMPT_BLOCK}
 state_file: "/etc/iplimit-guard/state.json"
 EOF
     else
-        read -rp "Foreign Hub URL (e.g. http://1.2.3.4:18080): " HUB_URL
-        read -rp "Hub Secret Token: " SECRET_TOKEN
+        read -erp "Foreign Hub URL (e.g. http://1.2.3.4:18080): " HUB_URL
+        read -erp "Hub Secret Token: " SECRET_TOKEN
 
         cat > "$CFG_FILE" <<EOF
 agent_id: "${AGENT_ID}"
@@ -449,12 +449,12 @@ flow_install_foreign_master() {
     echo -e "Select Foreign Master interface mode:"
     echo -e "  ${GREEN}1.${NC} Bot + CLI Only (Lightweight Hub + Telegram Bot)"
     echo -e "  ${GREEN}2.${NC} Web Panel + Bot (Full 3x-ui-style Bilingual Web Dashboard + Telegram Bot)"
-    read -rp "Choose [1-2, default 2]: " MASTER_MODE
+    read -erp "Choose [1-2, default 2]: " MASTER_MODE
     MASTER_MODE="${MASTER_MODE:-2}"
 
     install_binary ""
 
-    read -rp "Panel Display Name [Foreign-Master]: " PANEL_NAME
+    read -erp "Panel Display Name [Foreign-Master]: " PANEL_NAME
     PANEL_NAME="${PANEL_NAME:-Foreign-Master}"
 
     local web_enabled="false"
@@ -465,11 +465,15 @@ flow_install_foreign_master() {
 
     if [[ "$MASTER_MODE" == "2" ]]; then
         web_enabled="true"
-        read -rp "Web Panel HTTP Port [2096]: " web_port
+        read -erp "Web Panel HTTP Port [2096]: " web_port
         web_port="${web_port:-2096}"
-        read -rp "Web Panel Base Path (e.g. / or /guard) [/]: " web_base
-        web_base="${web_base:-/}"
-        read -rp "Web Panel Username [admin]: " web_user
+        read -erp "Web Panel URL Path (e.g. / or /guard) [/]: " web_base
+        web_base=$(echo "${web_base:-/}" | tr -d '[:space:]')
+        [[ -z "$web_base" ]] && web_base="/"
+        [[ "$web_base" != /* ]] && web_base="/${web_base}"
+        web_base="${web_base%/}"
+        [[ -z "$web_base" ]] && web_base="/"
+        read -erp "Web Panel Username [admin]: " web_user
         web_user="${web_user:-admin}"
         local web_pass=""
         while [[ -z "$web_pass" ]]; do
@@ -481,18 +485,18 @@ flow_install_foreign_master() {
 
     if [[ "$web_enabled" == "true" ]]; then
         echo -e "${YELLOW}(Optional: you can enter Telegram Bot Token now or configure it later inside the Web Panel)${NC}"
-        read -rp "Telegram Bot Token [Enter to skip for now]: " BOT_TOKEN
-        read -rp "Admin Numeric Telegram Chat ID [Enter to skip]: " ADMIN_ID
+        read -erp "Telegram Bot Token [Enter to skip for now]: " BOT_TOKEN
+        read -erp "Admin Numeric Telegram Chat ID [Enter to skip]: " ADMIN_ID
     else
-        read -rp "Telegram Bot Token (from @BotFather): " BOT_TOKEN
-        read -rp "Admin Numeric Telegram Chat ID: " ADMIN_ID
+        read -erp "Telegram Bot Token (from @BotFather): " BOT_TOKEN
+        read -erp "Admin Numeric Telegram Chat ID: " ADMIN_ID
     fi
 
-    read -rp "Hub API Listen Port (for Iran nodes/panels) [18080]: " HUB_PORT
+    read -erp "Hub API Listen Port (for Iran nodes/panels) [18080]: " HUB_PORT
     HUB_PORT="${HUB_PORT:-18080}"
-    read -rp "Ban Duration in minutes [10]: " BAN_MIN
+    read -erp "Ban Duration in minutes [10]: " BAN_MIN
     BAN_MIN="${BAN_MIN:-10}"
-    read -rp "Is 3x-ui installed on this Foreign server? [Y/n]: " HAS_PANEL
+    read -erp "Is 3x-ui installed on this Foreign server? [Y/n]: " HAS_PANEL
     HAS_PANEL="${HAS_PANEL:-Y}"
     ROLE_PANEL="true"
     if [[ "$HAS_PANEL" == "n" || "$HAS_PANEL" == "N" ]]; then
@@ -554,12 +558,24 @@ EOF
     echo ""
     "$BIN_DST" check -config "$CFG_FILE" || true
 
-    SERVER_IP=$(curl -4 -s --max-time 4 https://api.ipify.org || hostname -I | awk '{print $1}')
+    SERVER_IP=$(curl -4 -s --max-time 4 https://api.ipify.org 2>/dev/null || true)
+    if [[ ! "$SERVER_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        SERVER_IP=$(curl -4 -s --max-time 4 https://ifconfig.me 2>/dev/null || true)
+    fi
+    if [[ ! "$SERVER_IP" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        SERVER_IP=$(hostname -I | awk '{print $1}')
+    fi
+
+    local display_url="http://${SERVER_IP}:${web_port}/"
+    if [[ "$web_base" != "/" ]]; then
+        display_url="http://${SERVER_IP}:${web_port}${web_base}/"
+    fi
+
     echo ""
     echo -e "${GREEN}============================================================${NC}"
     echo -e "${GREEN}  Foreign Master Installed Successfully!${NC}"
     if [[ "$web_enabled" == "true" ]]; then
-        echo -e "  Web Panel URL: ${CYAN}http://${SERVER_IP}:${web_port}${web_base}${NC}"
+        echo -e "  Web Panel URL: ${CYAN}${display_url}${NC}"
         echo -e "  Username:      ${CYAN}${web_user}${NC}"
     fi
     echo -e "${YELLOW}  Credentials to connect your Iran nodes & outbound panels:${NC}"
@@ -573,20 +589,20 @@ flow_install_iran_node() {
     echo ""
     echo -e "${CYAN}--- Iran Tunnel Node Setup (Enforcer for Foreign Master Panel) ---${NC}"
     echo -e "${YELLOW}Can this Iran node reach GitHub directly?${NC}"
-    read -rp "Press Enter if YES, or paste a config link (vmess/vless/trojan/socks5): " FREE_NET_LINK
+    read -erp "Press Enter if YES, or paste a config link (vmess/vless/trojan/socks5): " FREE_NET_LINK
 
     install_firewall_deps
     install_binary "$FREE_NET_LINK"
 
-    read -rp "Node Display Name (e.g. Iran-v1, Iran-v2) [Iran-Node-1]: " NODE_NAME
+    read -erp "Node Display Name (e.g. Iran-v1, Iran-v2) [Iran-Node-1]: " NODE_NAME
     NODE_NAME="${NODE_NAME:-Iran-Node-1}"
     AGENT_ID=$(sanitize_id "$NODE_NAME")
     [[ -z "$AGENT_ID" ]] && AGENT_ID="iran-node-1"
 
-    read -rp "Foreign Hub URL (e.g. http://1.2.3.4:18080): " HUB_URL
-    read -rp "Hub Secret Token: " SECRET_TOKEN
-    read -rp "Tunnel port to exempt [Enter to skip]: " TUN_PORT
-    read -rp "Extra Foreign Server IP to whitelist [Enter to skip]: " EXTRA_IP
+    read -erp "Foreign Hub URL (e.g. http://1.2.3.4:18080): " HUB_URL
+    read -erp "Hub Secret Token: " SECRET_TOKEN
+    read -erp "Tunnel port to exempt [Enter to skip]: " TUN_PORT
+    read -erp "Extra Foreign Server IP to whitelist [Enter to skip]: " EXTRA_IP
 
     EXEMPT_BLOCK="    - 22"
     if [[ -n "$TUN_PORT" && "$TUN_PORT" =~ ^[0-9]+$ ]]; then
@@ -640,7 +656,7 @@ menu_install() {
     echo -e "  ${CYAN}2.${NC} New Version (3x-ui v3.x Master / Iran Node)"
     echo -e "  ${CYAN}0.${NC} Back"
     echo -e "${GREEN}==========================================${NC}"
-    read -rp "Choose [0-2]: " sub_choice
+    read -erp "Choose [0-2]: " sub_choice
 
     case "$sub_choice" in
         1) flow_install_outbound ;;
@@ -659,7 +675,7 @@ menu_new_version() {
     echo -e "  ${CYAN}2.${NC} Iran Node (Tunnel Enforcer)"
     echo -e "  ${CYAN}0.${NC} Back"
     echo -e "${GREEN}==========================================${NC}"
-    read -rp "Choose [0-2]: " role_choice
+    read -erp "Choose [0-2]: " role_choice
 
     case "$role_choice" in
         1) flow_install_foreign_master ;;
@@ -706,7 +722,7 @@ update_script_and_binary() {
         echo -e "${YELLOW}[WARN] IPLimit-Guard is not installed on this server!${NC}"
         echo -e "${YELLOW}       Please go back to the Main Menu and choose '1. Install' first.${NC}"
         echo ""
-        read -rp "Press Enter to return to Main Menu..." _
+        read -erp "Press Enter to return to Main Menu..." _
         menu_main
         return
     fi
@@ -721,7 +737,7 @@ update_script_and_binary() {
     saved_proxy=$(grep -E '^[[:space:]]*(bot_proxy_url|proxy_url):' "$CFG_FILE" | head -n1 | sed -E "s/^[^:]+:[[:space:]]*['\"]?//; s/['\"]?[[:space:]]*$//" || true)
 
     echo -e "${YELLOW}Press Enter to download directly (or via saved proxy), or paste a config link (vmess/vless/trojan/socks5):${NC}"
-    read -rp "Proxy link for update [Enter = auto]: " upd_proxy
+    read -erp "Proxy link for update [Enter = auto]: " upd_proxy
     if [[ -z "$upd_proxy" ]]; then
         upd_proxy="$saved_proxy"
     fi
@@ -738,7 +754,7 @@ update_script_and_binary() {
     echo ""
     "$BIN_DST" check -config "$CFG_FILE" || true
     echo ""
-    read -rp "Press Enter to return to Main Menu..." _
+    read -erp "Press Enter to return to Main Menu..." _
     menu_main
 }
 
@@ -748,7 +764,7 @@ edit_settings() {
         echo -e "${YELLOW}[WARN] IPLimit-Guard is not installed on this server!${NC}"
         echo -e "${YELLOW}       Please go back to the Main Menu and choose '1. Install' first.${NC}"
         echo ""
-        read -rp "Press Enter to return to Main Menu..." _
+        read -erp "Press Enter to return to Main Menu..." _
         menu_main
         return
     fi
@@ -771,9 +787,20 @@ edit_settings() {
         echo ""
         "$BIN_DST" check -config "$CFG_FILE" || true
         echo ""
-        read -rp "Press Enter to return to Main Menu..." _
+        read -erp "Press Enter to return to Main Menu..." _
     fi
     menu_main
+}
+
+confirm_uninstall() {
+    echo ""
+    read -erp "Are you sure you want to completely uninstall IPLimit-Guard? [y/N]: " ans
+    if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
+        uninstall_all
+    else
+        echo -e "${CYAN}[*] Uninstall cancelled.${NC}"
+        menu_main
+    fi
 }
 
 menu_main() {
@@ -787,13 +814,13 @@ menu_main() {
     echo -e "  ${CYAN}4.${NC} Uninstall"
     echo -e "  ${CYAN}5.${NC} Exit"
     echo -e "${GREEN}==========================================${NC}"
-    read -rp "Choose [1-5]: " main_choice
+    read -erp "Choose [1-5]: " main_choice
 
     case "$main_choice" in
         1) menu_install ;;
         2) edit_settings ;;
         3) update_script_and_binary ;;
-        4) uninstall_all ;;
+        4) confirm_uninstall ;;
         5) exit 0 ;;
         *) echo -e "${RED}Invalid option.${NC}"; menu_main ;;
     esac
