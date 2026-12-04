@@ -584,7 +584,58 @@ EOF
     echo -e "${GREEN}============================================================${NC}"
 }
 
-# ======================== FLOW 2B: NEW VERSION - IRAN TUNNEL NODE ========================
+# ======================== FLOW 2B: NEW VERSION - REMOTE FOREIGN PANEL (CONNECTS TO EXISTING HUB) ========================
+flow_install_remote_foreign_panel() {
+    echo ""
+    echo -e "${CYAN}--- Remote Foreign Panel v3.x (Connects to Existing Central Hub) ---${NC}"
+    install_binary ""
+
+    read -erp "Panel Display Name (e.g. Foreign-v3-Panel) [Foreign-v3]: " PANEL_NAME
+    PANEL_NAME="${PANEL_NAME:-Foreign-v3}"
+    AGENT_ID=$(sanitize_id "$PANEL_NAME")
+    [[ -z "$AGENT_ID" ]] && AGENT_ID="foreign-v3"
+
+    read -erp "Cluster Group Name (must match its Iran Nodes) [kharej-cluster]: " CLUSTER_GROUP
+    CLUSTER_GROUP="${CLUSTER_GROUP:-kharej-cluster}"
+    read -erp "Central Hub URL (e.g. http://172.105.87.62:18080): " HUB_URL
+    read -erp "Central Hub Secret Token: " SECRET_TOKEN
+    read -erp "Ban Duration in minutes [10]: " BAN_MIN
+    BAN_MIN="${BAN_MIN:-10}"
+
+    cat > "$CFG_FILE" <<EOF
+agent_id: "${AGENT_ID}"
+agent_name: "${PANEL_NAME}"
+target_group: "${CLUSTER_GROUP}"
+
+roles:
+  hub: false
+  panel: true
+  enforcer: false
+
+hub_client:
+  hub_url: "${HUB_URL}"
+  secret_token: "${SECRET_TOKEN}"
+
+panel:
+  db_path: "/etc/x-ui/x-ui.db"
+  xray_config_path: "/usr/local/x-ui/bin/config.json"
+  scan_interval_sec: 60
+  active_window_sec: 70
+  slot_hold_sec: 95
+  default_limit_ip: 0
+  ban_minutes: ${BAN_MIN}
+  selection_strategy: "ban_newest"
+
+state_file: "/etc/iplimit-guard/state.json"
+EOF
+    chmod 600 "$CFG_FILE"
+
+    setup_systemd
+    echo ""
+    "$BIN_DST" check -config "$CFG_FILE" || true
+}
+
+# ======================== FLOW 2C: NEW VERSION - IRAN TUNNEL NODE ========================
 flow_install_iran_node() {
     echo ""
     echo -e "${CYAN}--- Iran Tunnel Node Setup (Enforcer for Foreign Master Panel) ---${NC}"
@@ -599,8 +650,10 @@ flow_install_iran_node() {
     AGENT_ID=$(sanitize_id "$NODE_NAME")
     [[ -z "$AGENT_ID" ]] && AGENT_ID="iran-node-1"
 
-    read -erp "Foreign Hub URL (e.g. http://1.2.3.4:18080): " HUB_URL
-    read -erp "Hub Secret Token: " SECRET_TOKEN
+    read -erp "Cluster Group Name (must match its Foreign v3.x Panel) [kharej-cluster]: " CLUSTER_GROUP
+    CLUSTER_GROUP="${CLUSTER_GROUP:-kharej-cluster}"
+    read -erp "Central Hub URL (e.g. http://172.105.87.62:18080): " HUB_URL
+    read -erp "Central Hub Secret Token: " SECRET_TOKEN
     read -erp "Tunnel port to exempt [Enter to skip]: " TUN_PORT
     read -erp "Extra Foreign Server IP to whitelist [Enter to skip]: " EXTRA_IP
 
@@ -617,7 +670,7 @@ flow_install_iran_node() {
     cat > "$CFG_FILE" <<EOF
 agent_id: "${AGENT_ID}"
 agent_name: "${NODE_NAME}"
-target_group: "kharej-cluster"
+target_group: "${CLUSTER_GROUP}"
 
 roles:
   hub: false
@@ -671,15 +724,17 @@ menu_new_version() {
     echo -e "${GREEN}==========================================${NC}"
     echo -e "${BOLD}        Select Server Role (v3.x)${NC}"
     echo -e "${GREEN}==========================================${NC}"
-    echo -e "  ${CYAN}1.${NC} Foreign Master Panel (Hub + Telegram Bot)"
-    echo -e "  ${CYAN}2.${NC} Iran Node (Tunnel Enforcer)"
+    echo -e "  ${CYAN}1.${NC} Central Hub / Web Panel (Runs Bot & Web UI)"
+    echo -e "  ${CYAN}2.${NC} Remote Foreign Panel v3.x (Connects to existing Hub)"
+    echo -e "  ${CYAN}3.${NC} Iran Tunnel Node (Enforcer for a v3.x Panel)"
     echo -e "  ${CYAN}0.${NC} Back"
     echo -e "${GREEN}==========================================${NC}"
-    read -erp "Choose [0-2]: " role_choice
+    read -erp "Choose [0-3]: " role_choice
 
     case "$role_choice" in
         1) flow_install_foreign_master ;;
-        2) flow_install_iran_node ;;
+        2) flow_install_remote_foreign_panel ;;
+        3) flow_install_iran_node ;;
         0) menu_install ;;
         *) echo -e "${RED}Invalid option.${NC}"; menu_new_version ;;
     esac
