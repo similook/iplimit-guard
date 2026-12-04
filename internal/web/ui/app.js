@@ -54,14 +54,21 @@ const I18N = {
     admin_ids: "آیدی عددی ادمین‌ها (با کاما جدا کنید)",
     bot_proxy: "پروکسی / لینک کانفیگ ربات (اختیاری)",
     global_rules: "تنظیمات کلی آی‌پی لیمیت و پنل",
+    rules_card_title: "⏱ قوانین تست، مدت قطعی و انتخاب آی‌پی (اعمال خودکار روی همه پنل‌ها)",
+    scan_interval_min: "هر چند دقیقه تست بگیرد؟ (دقیقه)",
+    ban_duration_min: "آی‌پی غیرمجاز چند دقیقه قطع باشد؟ (دقیقه)",
+    which_ip_cut: "کدام آی‌پی قطع شود؟ (جدید یا قدیمی)",
+    web_creds_title: "امنیت و ورود پنل وب",
+    quick_unban_title: "🔓 آزادسازی فوری آی‌پی (هم‌زمان با ربات روی تمام سرورها)",
+    unban_this_ip: "آزادسازی این آی‌پی",
     scan_interval: "بازه تست (ثانیه)",
     default_limit: "سقف پیش‌فرض (0 = از سنایی)",
     strategy: "سیاست انتخاب آی‌پی",
-    strat_newest: "بن آی‌پی جدیدتر (حفظ نفر اول)",
-    strat_oldest: "بن آی‌پی قدیمی‌تر (حفظ نت جدید)",
+    strat_newest: "🆕 آی‌پی جدیدتر (اضافه) قطع شود — نفر اول وصل بماند",
+    strat_oldest: "🕰 آی‌پی قدیمی‌تر قطع شود — نت جدید وصل بماند",
     web_user: "نام کاربری پنل وب",
     web_pass: "رمز عبور جدید (خالی = بدون تغییر)",
-    save_settings: "ذخیره تمام تنظیمات",
+    save_settings: "💾 ذخیره و اعمال فوری تمام تنظیمات",
     add_server_title: "تعریف سرور جدید",
     server_name: "نام سرور (مثلاً Iran-1 یا Iran-v1)",
     server_type: "نوع سرور",
@@ -143,14 +150,21 @@ const I18N = {
     admin_ids: "Admin Numeric Chat IDs (comma-separated)",
     bot_proxy: "Bot Proxy / Config Link (optional)",
     global_rules: "Global IP Limit & Panel Credentials",
+    rules_card_title: "⏱ Test Interval, Ban Duration & IP Selection Policy (Syncs to All Panels)",
+    scan_interval_min: "Check / Test Every (minutes)",
+    ban_duration_min: "Disconnect / Ban Duration (minutes)",
+    which_ip_cut: "Which IP Should Be Disconnected?",
+    web_creds_title: "Web Panel Access & Security",
+    quick_unban_title: "🔓 Quick IP Unban (Instant Across All Servers & Synced with Bot)",
+    unban_this_ip: "Unban This IP",
     scan_interval: "Scan Interval (sec)",
     default_limit: "Default Limit (0 = from 3x-ui)",
     strategy: "Selection Strategy",
-    strat_newest: "Ban Newest (Keep First Connected)",
-    strat_oldest: "Ban Oldest (Keep Newest IP)",
+    strat_newest: "🆕 Disconnect Newer (Extra) IP — Keep First User",
+    strat_oldest: "🕰 Disconnect Older IP — Keep Newest Connection",
     web_user: "Web Panel Username",
     web_pass: "New Password (empty = unchanged)",
-    save_settings: "Save All Settings",
+    save_settings: "💾 Save & Apply All Settings",
     add_server_title: "Register New Server",
     server_name: "Server Name (e.g. Iran-1 or Iran-v1)",
     server_type: "Server Role",
@@ -292,7 +306,12 @@ async function loadOverview() {
   $("kpi-servers-val").textContent = `${d.online_servers} / ${d.total_servers}`;
   $("kpi-users-val").textContent = d.total_online_users;
   $("kpi-bans-val").textContent = d.active_bans;
-  $("kpi-policy-val").textContent = `${d.ban_minutes}m · ${d.selection_strategy}`;
+  const scanMin = ((d.scan_interval_sec || 60) / 60).toFixed(1).replace(/\.0$/, "");
+  const stratShort =
+    d.selection_strategy === "ban_oldest"
+      ? currentLang === "fa" ? "قطع قدیمی" : "Oldest"
+      : currentLang === "fa" ? "قطع جدید" : "Newest";
+  $("kpi-policy-val").textContent = `Test: ${scanMin}m · Ban: ${d.ban_minutes}m · ${stratShort}`;
 
   $("ov-hub-url").textContent = d.hub_url;
   const secEl = $("ov-secret");
@@ -409,7 +428,8 @@ async function loadSettings() {
   $("set-admin-ids").value = d.admin_chat_ids || "";
   $("set-bot-proxy").value = d.bot_proxy_url || "";
   $("set-ban-mins").value = d.ban_minutes || 10;
-  $("set-scan-sec").value = d.scan_interval_sec || 60;
+  const mins = Math.max(0.5, Math.round(((d.scan_interval_sec || 60) / 60) * 10) / 10);
+  $("set-scan-min").value = mins;
   $("set-def-limit").value = d.default_limit_ip || 0;
   $("set-strategy").value = d.selection_strategy || "ban_newest";
   $("set-web-user").value = d.web_username || "admin";
@@ -503,11 +523,48 @@ document.addEventListener("DOMContentLoaded", async () => {
     showLogin();
   };
 
-  $("unban-all-btn").onclick = async () => {
+  const doUnbanAll = async () => {
     await api("bans/unban", { method: "POST", body: JSON.stringify({ all: true }) });
     toast(t("unban_ok"));
-    loadBansAndWhitelist();
+    loadCurrentTab();
   };
+  $("unban-all-btn").onclick = doUnbanAll;
+  $("ov-unban-all-btn").onclick = doUnbanAll;
+
+  $("ov-unban-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const ip = $("ov-unban-ip").value.trim();
+    if (!ip) return;
+    try {
+      await api("bans/unban", { method: "POST", body: JSON.stringify({ ip }) });
+      $("ov-unban-ip").value = "";
+      toast(t("unban_ok"));
+      loadOverview();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+
+  $("bans-quick-unban-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const ip = $("bans-unban-ip").value.trim();
+    if (!ip) return;
+    try {
+      await api("bans/unban", { method: "POST", body: JSON.stringify({ ip }) });
+      $("bans-unban-ip").value = "";
+      toast(t("unban_ok"));
+      loadBansAndWhitelist();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+
+  document.querySelectorAll(".preset-scan").forEach((btn) => {
+    btn.onclick = () => { $("set-scan-min").value = btn.dataset.val; };
+  });
+  document.querySelectorAll(".preset-ban").forEach((btn) => {
+    btn.onclick = () => { $("set-ban-mins").value = btn.dataset.val; };
+  });
 
   $("manual-ban-form").onsubmit = async (e) => {
     e.preventDefault();
@@ -547,6 +604,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("settings-form").onsubmit = async (e) => {
     e.preventDefault();
     try {
+      const scanMins = parseFloat($("set-scan-min").value) || 1;
+      const scanSec = Math.max(5, Math.min(3600, Math.round(scanMins * 60)));
       await api("settings", {
         method: "PUT",
         body: JSON.stringify({
@@ -554,7 +613,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           admin_chat_ids: $("set-admin-ids").value,
           bot_proxy_url: $("set-bot-proxy").value,
           ban_minutes: parseInt($("set-ban-mins").value, 10) || 10,
-          scan_interval_sec: parseInt($("set-scan-sec").value, 10) || 60,
+          scan_interval_sec: scanSec,
           default_limit_ip: parseInt($("set-def-limit").value, 10) || 0,
           selection_strategy: $("set-strategy").value,
           web_username: $("set-web-user").value,

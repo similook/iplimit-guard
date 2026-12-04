@@ -229,10 +229,10 @@ install_binary() {
     else
         start_temp_download_proxy "$proxy_link"
         echo -e "${CYAN}[*] Downloading ${BIN_NAME} from GitHub (${GITHUB_REPO})...${NC}"
-        local url_rel="https://github.com/${GITHUB_REPO}/releases/latest/download/${BIN_NAME}"
         local url_raw="https://raw.githubusercontent.com/${GITHUB_REPO}/main/dist/${BIN_NAME}"
-        if ! curl -fL --connect-timeout 15 --max-time 180 "${CURL_PROXY_ARGS[@]}" "$url_rel" -o "$tmp_bin" 2>/dev/null; then
-            curl -fL --connect-timeout 15 --max-time 180 "${CURL_PROXY_ARGS[@]}" "$url_raw" -o "$tmp_bin"
+        local url_rel="https://github.com/${GITHUB_REPO}/releases/latest/download/${BIN_NAME}"
+        if ! curl -fL --connect-timeout 15 --max-time 180 "${CURL_PROXY_ARGS[@]}" "$url_raw" -o "$tmp_bin" 2>/dev/null; then
+            curl -fL --connect-timeout 15 --max-time 180 "${CURL_PROXY_ARGS[@]}" "$url_rel" -o "$tmp_bin"
         fi
         cleanup_temp_proxy
     fi
@@ -742,20 +742,39 @@ update_script_and_binary() {
         upd_proxy="$saved_proxy"
     fi
 
-    install_binary "$upd_proxy"
+    # 1. Force-download latest core binary from GitHub (always fresh, never reusing stale local file)
+    start_temp_download_proxy "$upd_proxy"
+    echo -e "${CYAN}[1/2] Updating core binary (${BIN_NAME}) from GitHub...${NC}"
+    local tmp_bin="${BIN_DST}.tmp"
+    local url_raw="https://raw.githubusercontent.com/${GITHUB_REPO}/main/dist/${BIN_NAME}"
+    local url_rel="https://github.com/${GITHUB_REPO}/releases/latest/download/${BIN_NAME}"
+    if ! curl -fL --connect-timeout 15 --max-time 180 "${CURL_PROXY_ARGS[@]}" "$url_raw" -o "$tmp_bin" 2>/dev/null; then
+        curl -fL --connect-timeout 15 --max-time 180 "${CURL_PROXY_ARGS[@]}" "$url_rel" -o "$tmp_bin"
+    fi
+    chmod +x "$tmp_bin"
+    mv -f "$tmp_bin" "$BIN_DST"
+
+    # 2. Force-download latest menu script (iplimit-menu) from GitHub
+    echo -e "${CYAN}[2/2] Updating menu script (${MENU_DST}) from GitHub...${NC}"
+    if curl -fLs --connect-timeout 15 --max-time 45 "${CURL_PROXY_ARGS[@]}" \
+        "https://raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/install.sh" -o "${MENU_DST}.tmp"; then
+        chmod +x "${MENU_DST}.tmp"
+        mv -f "${MENU_DST}.tmp" "$MENU_DST"
+    fi
+    cleanup_temp_proxy
 
     local new_ver
     new_ver=$("$BIN_DST" version 2>/dev/null || echo "unknown")
-    echo -e "${GREEN}[OK] Updated binary: ${old_ver} -> ${new_ver}${NC}"
-    echo -e "${GREEN}[OK] Updated shortcut menu: ${MENU_DST} (your config.yaml was kept intact)${NC}"
+    echo -e "${GREEN}[OK] Core updated: ${old_ver} -> ${new_ver}${NC}"
+    echo -e "${GREEN}[OK] Menu script updated: ${MENU_DST} (your config.yaml was kept intact)${NC}"
 
     systemctl restart iplimit-guard.service || true
     sleep 1
     echo ""
     "$BIN_DST" check -config "$CFG_FILE" || true
     echo ""
-    read -erp "Press Enter to return to Main Menu..." _
-    menu_main
+    read -erp "Press Enter to reload the updated menu..." _
+    exec "$MENU_DST"
 }
 
 edit_settings() {

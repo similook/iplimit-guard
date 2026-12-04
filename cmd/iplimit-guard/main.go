@@ -26,7 +26,7 @@ import (
 	"iplimit-guard/internal/web"
 )
 
-const version = "2.0.0"
+const version = "2.1.0"
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -410,56 +410,59 @@ func runDaemon(args []string) {
 	var latestProtected atomic.Value
 	latestProtected.Store(initialProtected)
 
-	// Heartbeat loop (for both local Hub registration & remote Hub reporting)
-	go func() {
-		sendHB := func() {
-			activeBans := 0
-			if enforcer != nil {
-				activeBans = enforcer.ActiveCount()
-			} else if engine != nil {
-				activeBans = engine.ActiveBanCount()
-			}
-			pVer, _ := lastPanelVer.Load().(string)
-			prot, _ := latestProtected.Load().([]string)
+	// Heartbeat loop (only register local node in server list if it actually runs a Panel or Enforcer;
+	// a pure Foreign Hub/Web/Bot server without 3x-ui won't clutter the Telegram Bot or Web Panel server list!)
+	if cfg.Roles.Panel || cfg.Roles.Enforcer {
+		go func() {
+			sendHB := func() {
+				activeBans := 0
+				if enforcer != nil {
+					activeBans = enforcer.ActiveCount()
+				} else if engine != nil {
+					activeBans = engine.ActiveBanCount()
+				}
+				pVer, _ := lastPanelVer.Load().(string)
+				prot, _ := latestProtected.Load().([]string)
 
-			hb := models.AgentHeartbeat{
-				AgentID:      cfg.AgentID,
-				AgentName:    cfg.AgentName,
-				Role:         describeRoles(cfg.Roles),
-				TargetGroup:  cfg.TargetGroup,
-				PanelVersion: pVer,
-				OnlineUsers:  int(lastOnlineUsers.Load()),
-				ActiveBans:   activeBans,
-				XrayAPIOK:    lastXrayOK.Load(),
-				ProtectedIPs: prot,
-			}
+				hb := models.AgentHeartbeat{
+					AgentID:      cfg.AgentID,
+					AgentName:    cfg.AgentName,
+					Role:         describeRoles(cfg.Roles),
+					TargetGroup:  cfg.TargetGroup,
+					PanelVersion: pVer,
+					OnlineUsers:  int(lastOnlineUsers.Load()),
+					ActiveBans:   activeBans,
+					XrayAPIOK:    lastXrayOK.Load(),
+					ProtectedIPs: prot,
+				}
 
-			if hubSrv != nil {
-				hubSrv.RegisterHeartbeat(hb)
-			} else if hubCli != nil {
-				hbCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-				globalProt, err := hubCli.SendHeartbeat(hbCtx, hb)
-				cancel()
-				if err != nil {
-					log.Printf("[HubClient] Heartbeat warning: %v", err)
-				} else if enforcer != nil && len(globalProt) > 0 {
-					enforcer.AddProtectedIPs(globalProt)
+				if hubSrv != nil {
+					hubSrv.RegisterHeartbeat(hb)
+				} else if hubCli != nil {
+					hbCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+					globalProt, err := hubCli.SendHeartbeat(hbCtx, hb)
+					cancel()
+					if err != nil {
+						log.Printf("[HubClient] Heartbeat warning: %v", err)
+					} else if enforcer != nil && len(globalProt) > 0 {
+						enforcer.AddProtectedIPs(globalProt)
+					}
 				}
 			}
-		}
 
-		sendHB()
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				sendHB()
+			sendHB()
+			ticker := time.NewTicker(15 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					sendHB()
+				}
 			}
-		}
-	}()
+		}()
+	}
 
 	// Panel Scanner Loop (runs if Roles.Panel == true)
 	if cfg.Roles.Panel {
@@ -495,10 +498,14 @@ func runDaemon(args []string) {
 				}
 
 				nextInterval := cfg.Panel.ScanIntervalSec
+				if dyn.ScanIntervalSec >= 5 {
+					nextInterval = dyn.ScanIntervalSec
+				}
 				if scanOv, ok := dyn.PanelScanInterval[cfg.AgentID]; ok && scanOv >= 5 {
 					nextInterval = scanOv
 				}
 				currentIntervalSec = nextInterval
+				engine.SyncScanInterval(nextInterval)
 
 				apiAddr := cfg.Panel.XrayAPIServer
 				if apiAddr == "" {

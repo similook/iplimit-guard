@@ -92,8 +92,9 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc(prefix+"/api/settings", s.requireAuth(s.handleSettings))
 	mux.HandleFunc(prefix+"/api/bot/test", s.requireAuth(s.handleBotTest))
 
-	// Static SPA UI serving
+	// Static SPA UI serving (with no-cache so browser always loads latest UI after updates)
 	uiHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 		if prefix != "" {
 			if r.URL.Path == prefix {
 				http.Redirect(w, r, prefix+"/", http.StatusMovedPermanently)
@@ -289,6 +290,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"secret_token":       secret,
 		"bot_configured":     botConfigured,
 		"ban_minutes":        dyn.BanMinutes,
+		"scan_interval_sec":  dyn.ScanIntervalSec,
 		"selection_strategy": dyn.SelectionStrategy,
 	})
 }
@@ -540,21 +542,31 @@ func (s *Server) handleUnban(w http.ResponseWriter, r *http.Request) {
 		if s.onUnban != nil {
 			s.onUnban(nil, true)
 		}
+		if s.tgBot != nil {
+			s.tgBot.NotifyAdminHTML("🔓 <b>آزادسازی کامل از پنل وب</b>\nتمامی آی‌پی‌های مسدود روی همه سرورها آزاد شدند.")
+		}
 		writeJSON(w, map[string]any{"ok": true, "unbanned": n})
 		return
 	}
 	if req.EventID != "" {
-		ips, _, _, ok := s.hubSrv.UnbanByEvent(req.EventID)
+		ips, email, panelName, ok := s.hubSrv.UnbanByEvent(req.EventID)
 		if ok && s.onUnban != nil {
 			s.onUnban(ips, false)
+		}
+		if ok && s.tgBot != nil {
+			s.tgBot.NotifyAdminHTML("🔓 <b>آزادسازی از پنل وب</b>\nپنل: <b>" + panelName + "</b>\nکاربر: <code>" + email + "</code>\nآی‌پی‌ها: <code>" + strings.Join(ips, ", ") + "</code>")
 		}
 		writeJSON(w, map[string]any{"ok": ok, "ips": ips})
 		return
 	}
 	if req.IP != "" {
-		s.hubSrv.UnbanIP(req.IP)
+		ipClean := strings.TrimSpace(req.IP)
+		s.hubSrv.UnbanIP(ipClean)
 		if s.onUnban != nil {
-			s.onUnban([]string{req.IP}, false)
+			s.onUnban([]string{ipClean}, false)
+		}
+		if s.tgBot != nil {
+			s.tgBot.NotifyAdminHTML("🔓 <b>آزادسازی آی‌پی از پنل وب</b>\nآی‌پی <code>" + ipClean + "</code> روی تمام سرورها آزاد شد.")
 		}
 		writeJSON(w, map[string]any{"ok": true})
 		return
@@ -629,11 +641,15 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		dyn := s.state.Get()
 		s.cfgMu.RLock()
+		scanSec := dyn.ScanIntervalSec
+		if scanSec < 5 {
+			scanSec = s.cfg.Panel.ScanIntervalSec
+		}
 		resp := map[string]any{
 			"ok":                 true,
 			"ban_minutes":        dyn.BanMinutes,
 			"selection_strategy": dyn.SelectionStrategy,
-			"scan_interval_sec":  s.cfg.Panel.ScanIntervalSec,
+			"scan_interval_sec":  scanSec,
 			"default_limit_ip":   s.cfg.Panel.DefaultLimitIP,
 			"bot_token":          s.cfg.Hub.BotToken,
 			"admin_chat_ids":     joinInt64(s.cfg.Hub.AdminChatIDs),
@@ -667,6 +683,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if req.BanMinutes >= 1 && req.BanMinutes <= 10080 {
 			_ = s.state.SetBanMinutes(req.BanMinutes)
 		}
+		if req.ScanIntervalSec >= 5 && req.ScanIntervalSec <= 3600 {
+			_ = s.state.SetScanIntervalSec(req.ScanIntervalSec)
+		}
 		if req.SelectionStrategy == "ban_newest" || req.SelectionStrategy == "ban_oldest" {
 			_ = s.state.SetStrategy(req.SelectionStrategy)
 		}
@@ -680,7 +699,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if req.SelectionStrategy == "ban_newest" || req.SelectionStrategy == "ban_oldest" {
 			s.cfg.Panel.SelectionStrategy = req.SelectionStrategy
 		}
-		if req.ScanIntervalSec >= 5 && req.ScanIntervalSec <= 600 {
+		if req.ScanIntervalSec >= 5 && req.ScanIntervalSec <= 3600 {
 			s.cfg.Panel.ScanIntervalSec = req.ScanIntervalSec
 		}
 		if req.DefaultLimitIP >= 0 && req.DefaultLimitIP <= 100 {

@@ -106,6 +106,24 @@ func (b *Bot) SendTestMessage(ctx context.Context) (string, error) {
 	return botUser, nil
 }
 
+// NotifyAdminHTML sends a short informational HTML notice (e.g. Web Panel unban sync) to all admins.
+func (b *Bot) NotifyAdminHTML(htmlText string) {
+	b.mu.RLock()
+	tok := b.token
+	admins := append([]int64{}, b.adminSlice...)
+	b.mu.RUnlock()
+	if tok == "" || len(admins) == 0 {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for _, id := range admins {
+			_ = b.sendMessage(ctx, id, htmlText, nil)
+		}
+	}()
+}
+
 // CheckConnection verifies that the Bot can reach api.telegram.org (including over a vmess:// or vless:// link)
 // and returns the bot's @username.
 func (b *Bot) CheckConnection(ctx context.Context) (string, error) {

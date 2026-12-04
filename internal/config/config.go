@@ -232,6 +232,7 @@ func NewRuntimeState(path string, initialBanMin int, initialStrategy string, ini
 		path: path,
 		settings: models.DynamicSettings{
 			BanMinutes:          initialBanMin,
+			ScanIntervalSec:     60,
 			SelectionStrategy:   initialStrategy,
 			ExtraWhitelist:      append([]string{}, initialWhitelist...),
 			PanelDefaultLimitIP: make(map[string]int),
@@ -255,6 +256,9 @@ func (rs *RuntimeState) load() {
 	}
 	if loaded.BanMinutes >= 1 {
 		rs.settings.BanMinutes = loaded.BanMinutes
+	}
+	if loaded.ScanIntervalSec >= 5 {
+		rs.settings.ScanIntervalSec = loaded.ScanIntervalSec
 	}
 	if loaded.SelectionStrategy == "ban_newest" || loaded.SelectionStrategy == "ban_oldest" {
 		rs.settings.SelectionStrategy = loaded.SelectionStrategy
@@ -297,8 +301,13 @@ func (rs *RuntimeState) saveLocked() error {
 func (rs *RuntimeState) Get() models.DynamicSettings {
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()
+	scanSec := rs.settings.ScanIntervalSec
+	if scanSec < 5 {
+		scanSec = 60
+	}
 	cp := models.DynamicSettings{
 		BanMinutes:          rs.settings.BanMinutes,
+		ScanIntervalSec:     scanSec,
 		SelectionStrategy:   rs.settings.SelectionStrategy,
 		ExtraWhitelist:      append([]string{}, rs.settings.ExtraWhitelist...),
 		PanelDefaultLimitIP: make(map[string]int, len(rs.settings.PanelDefaultLimitIP)),
@@ -322,6 +331,16 @@ func (rs *RuntimeState) SetBanMinutes(minutes int) error {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	rs.settings.BanMinutes = minutes
+	return rs.saveLocked()
+}
+
+func (rs *RuntimeState) SetScanIntervalSec(sec int) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if sec < 5 {
+		sec = 5
+	}
+	rs.settings.ScanIntervalSec = sec
 	return rs.saveLocked()
 }
 

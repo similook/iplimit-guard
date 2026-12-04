@@ -94,6 +94,7 @@ type RegisteredServer struct {
 // DynamicSettings holds settings changeable live from the Telegram Bot or Web Panel.
 type DynamicSettings struct {
 	BanMinutes          int                `json:"ban_minutes"`
+	ScanIntervalSec     int                `json:"scan_interval_sec"`  // Global test/scan interval in seconds (synced to all panels!)
 	SelectionStrategy   string             `json:"selection_strategy"` // "ban_newest" (default) or "ban_oldest"
 	ExtraWhitelist      []string           `json:"extra_whitelist"`
 	PanelDefaultLimitIP map[string]int     `json:"panel_default_limit_ip"` // Optional fallback limitIp per panel_id when client's limitIp == 0

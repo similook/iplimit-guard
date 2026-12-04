@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>IPLimit-Guard Panel</title>
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style.css?v=2.1.0" />
 </head>
 <body>
   <!-- Toast notification -->
@@ -43,7 +43,7 @@
         <span class="brand-icon">🛡</span>
         <div>
           <div class="brand-title">IPLimit-Guard</div>
-          <div class="brand-sub">v2.0 Panel</div>
+          <div class="brand-sub">v2.1 Panel</div>
         </div>
       </div>
       <nav class="nav-list">
@@ -121,6 +121,17 @@
 
         <div class="card">
           <div class="card-head">
+            <h3 data-i18n="quick_unban_title">🔓 آزادسازی فوری آی‌پی (هم‌زمان با ربات روی تمام سرورها)</h3>
+            <button id="ov-unban-all-btn" class="btn btn-danger btn-sm" type="button" data-i18n="unban_all">آزادسازی همه آی‌پی‌ها</button>
+          </div>
+          <form id="ov-unban-form" class="inline-form">
+            <input id="ov-unban-ip" type="text" placeholder="5.200.10.20" required />
+            <button class="btn btn-primary btn-sm" type="submit" data-i18n="unban_this_ip">آزادسازی این آی‌پی</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
             <h3 data-i18n="recent_violations">گزارش تخلف‌های اخیر</h3>
           </div>
           <div class="table-wrap">
@@ -172,8 +183,12 @@
         <div class="card">
           <div class="card-head">
             <h3 data-i18n="active_bans">آی‌پی‌های در حال حاضر مسدود</h3>
-            <button id="unban-all-btn" class="btn btn-danger btn-sm" type="button" data-i18n="unban_all">آزادسازی همه</button>
+            <button id="unban-all-btn" class="btn btn-danger btn-sm" type="button" data-i18n="unban_all">آزادسازی همه آی‌پی‌ها</button>
           </div>
+          <form id="bans-quick-unban-form" class="inline-form" style="margin-bottom: 14px;">
+            <input id="bans-unban-ip" type="text" placeholder="IP to unban immediately (e.g. 5.200.10.20)" required />
+            <button class="btn btn-primary btn-sm" type="submit" data-i18n="unban_this_ip">آزادسازی این آی‌پی</button>
+          </form>
           <div class="table-wrap">
             <table>
               <thead>
@@ -236,56 +251,76 @@
 
       <!-- TAB 4: SETTINGS & BOT -->
       <section id="tab-settings" class="tab-panel hidden">
-        <form id="settings-form" class="two-col">
+        <form id="settings-form" class="form-stack">
           <div class="card">
             <div class="card-head">
-              <h3 data-i18n="tg_settings">تنظیمات ربات تلگرام</h3>
-              <button id="test-bot-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="test_bot">تست ارسال پیام</button>
+              <h3 data-i18n="rules_card_title">⏱ قوانین تست، مدت قطعی و انتخاب آی‌پی (اعمال خودکار روی همه پنل‌ها)</h3>
             </div>
-            <div class="form-stack">
+            <div class="two-col">
               <div class="field">
-                <label data-i18n="bot_token">توکن ربات تلگرام (@BotFather)</label>
-                <input id="set-bot-token" type="text" placeholder="123456:ABCDEF..." />
+                <label data-i18n="scan_interval_min">هر چند دقیقه تست بگیرد؟ (دقیقه)</label>
+                <input id="set-scan-min" type="number" step="0.5" min="0.5" max="60" value="1" />
+                <div class="preset-row">
+                  <button type="button" class="btn btn-ghost btn-xs preset-scan" data-val="0.5">30s</button>
+                  <button type="button" class="btn btn-ghost btn-xs preset-scan" data-val="1">1m</button>
+                  <button type="button" class="btn btn-ghost btn-xs preset-scan" data-val="2">2m</button>
+                  <button type="button" class="btn btn-ghost btn-xs preset-scan" data-val="5">5m</button>
+                  <button type="button" class="btn btn-ghost btn-xs preset-scan" data-val="10">10m</button>
+                </div>
               </div>
+
               <div class="field">
-                <label data-i18n="admin_ids">آیدی عددی ادمین‌ها (با کاما جدا کنید)</label>
-                <input id="set-admin-ids" type="text" placeholder="123456789,987654321" />
+                <label data-i18n="ban_duration_min">آی‌پی غیرمجاز چند دقیقه قطع باشد؟ (دقیقه)</label>
+                <input id="set-ban-mins" type="number" min="1" max="10080" value="10" />
+                <div class="preset-row">
+                  <button type="button" class="btn btn-ghost btn-xs preset-ban" data-val="5">5m</button>
+                  <button type="button" class="btn btn-ghost btn-xs preset-ban" data-val="10">10m</button>
+                  <button type="button" class="btn btn-ghost btn-xs preset-ban" data-val="15">15m</button>
+                  <button type="button" class="btn btn-ghost btn-xs preset-ban" data-val="30">30m</button>
+                  <button type="button" class="btn btn-ghost btn-xs preset-ban" data-val="60">60m</button>
+                </div>
               </div>
+
               <div class="field">
-                <label data-i18n="bot_proxy">پروکسی / لینک کانفیگ ربات (اختیاری)</label>
-                <input id="set-bot-proxy" type="text" placeholder="vmess:// or vless:// or empty for direct" />
+                <label data-i18n="which_ip_cut">کدام آی‌پی قطع شود؟ (جدید یا قدیمی)</label>
+                <select id="set-strategy">
+                  <option value="ban_newest" data-i18n="strat_newest">🆕 آی‌پی جدیدتر (اضافه) قطع شود — نفر اول وصل بماند</option>
+                  <option value="ban_oldest" data-i18n="strat_oldest">🕰 آی‌پی قدیمی‌تر قطع شود — نت جدید وصل بماند</option>
+                </select>
+              </div>
+
+              <div class="field">
+                <label data-i18n="default_limit">سقف پیش‌فرض آی‌پی (0 = از داخل خود سنایی)</label>
+                <input id="set-def-limit" type="number" min="0" max="100" value="0" />
               </div>
             </div>
           </div>
 
-          <div class="card">
-            <div class="card-head"><h3 data-i18n="global_rules">تنظیمات کلی آی‌پی لیمیت و پنل</h3></div>
-            <div class="form-stack">
-              <div class="field-row">
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head">
+                <h3 data-i18n="tg_settings">تنظیمات ربات تلگرام</h3>
+                <button id="test-bot-btn" class="btn btn-ghost btn-sm" type="button" data-i18n="test_bot">تست ارسال پیام</button>
+              </div>
+              <div class="form-stack">
                 <div class="field">
-                  <label data-i18n="ban_minutes">مدت مسدودی (دقیقه)</label>
-                  <input id="set-ban-mins" type="number" min="1" max="10080" />
+                  <label data-i18n="bot_token">توکن ربات تلگرام (@BotFather)</label>
+                  <input id="set-bot-token" type="text" placeholder="123456:ABCDEF..." />
                 </div>
                 <div class="field">
-                  <label data-i18n="scan_interval">بازه تست (ثانیه)</label>
-                  <input id="set-scan-sec" type="number" min="5" max="600" />
+                  <label data-i18n="admin_ids">آیدی عددی ادمین‌ها (با کاما جدا کنید)</label>
+                  <input id="set-admin-ids" type="text" placeholder="123456789,987654321" />
+                </div>
+                <div class="field">
+                  <label data-i18n="bot_proxy">پروکسی / لینک کانفیگ ربات (اختیاری)</label>
+                  <input id="set-bot-proxy" type="text" placeholder="vmess:// or vless:// or empty for direct" />
                 </div>
               </div>
-              <div class="field-row">
-                <div class="field">
-                  <label data-i18n="default_limit">سقف پیش‌فرض پنل (0 = از سنایی)</label>
-                  <input id="set-def-limit" type="number" min="0" max="100" />
-                </div>
-                <div class="field">
-                  <label data-i18n="strategy">سیاست انتخاب آی‌پی</label>
-                  <select id="set-strategy">
-                    <option value="ban_newest" data-i18n="strat_newest">بن آی‌پی جدیدتر (حفظ نفر اول)</option>
-                    <option value="ban_oldest" data-i18n="strat_oldest">بن آی‌پی قدیمی‌تر (حفظ نت جدید)</option>
-                  </select>
-                </div>
-              </div>
-              <hr class="divider" />
-              <div class="field-row">
+            </div>
+
+            <div class="card">
+              <div class="card-head"><h3 data-i18n="web_creds_title">امنیت و ورود پنل وب</h3></div>
+              <div class="form-stack">
                 <div class="field">
                   <label data-i18n="web_user">نام کاربری پنل وب</label>
                   <input id="set-web-user" type="text" />
@@ -294,8 +329,8 @@
                   <label data-i18n="web_pass">رمز عبور جدید (خالی = بدون تغییر)</label>
                   <input id="set-web-pass" type="password" autocomplete="new-password" />
                 </div>
+                <button class="btn btn-primary btn-full" type="submit" style="margin-top: 8px;" data-i18n="save_settings">💾 ذخیره و اعمال فوری تمام تنظیمات</button>
               </div>
-              <button class="btn btn-primary" type="submit" data-i18n="save_settings">ذخیره تمام تنظیمات</button>
             </div>
           </div>
         </form>
@@ -368,6 +403,6 @@
     </div>
   </div>
 
-  <script src="app.js"></script>
+  <script src="app.js?v=2.1.0"></script>
 </body>
 </html>

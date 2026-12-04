@@ -391,6 +391,19 @@ func (e *Engine) ClearAllBans() {
 	e.activeBans = make(map[string]banEntry)
 }
 
+// SyncScanInterval adjusts activeWindowSec and slotHoldSec dynamically when ScanInterval changes live.
+func (e *Engine) SyncScanInterval(scanIntervalSec int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	aw := int64(scanIntervalSec) + 15
+	if aw < 50 {
+		aw = 50
+	}
+	sh := aw + 25
+	e.activeWindowSec = aw
+	e.slotHoldSec = sh
+}
+
 func (e *Engine) ActiveBanCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
