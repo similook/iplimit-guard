@@ -234,6 +234,7 @@ func NewRuntimeState(path string, initialBanMin int, initialStrategy string, ini
 			BanMinutes:          initialBanMin,
 			ScanIntervalSec:     60,
 			SelectionStrategy:   initialStrategy,
+			AlertTitle:          "محدودیت کاربر",
 			ExtraWhitelist:      append([]string{}, initialWhitelist...),
 			PanelDefaultLimitIP: make(map[string]int),
 			PanelBanMinutes:     make(map[string]int),
@@ -262,6 +263,9 @@ func (rs *RuntimeState) load() {
 	}
 	if loaded.SelectionStrategy == "ban_newest" || loaded.SelectionStrategy == "ban_oldest" {
 		rs.settings.SelectionStrategy = loaded.SelectionStrategy
+	}
+	if strings.TrimSpace(loaded.AlertTitle) != "" {
+		rs.settings.AlertTitle = strings.TrimSpace(loaded.AlertTitle)
 	}
 	if loaded.ExtraWhitelist != nil {
 		rs.settings.ExtraWhitelist = loaded.ExtraWhitelist
@@ -305,10 +309,15 @@ func (rs *RuntimeState) Get() models.DynamicSettings {
 	if scanSec < 5 {
 		scanSec = 60
 	}
+	alertTitle := strings.TrimSpace(rs.settings.AlertTitle)
+	if alertTitle == "" {
+		alertTitle = "محدودیت کاربر"
+	}
 	cp := models.DynamicSettings{
 		BanMinutes:          rs.settings.BanMinutes,
 		ScanIntervalSec:     scanSec,
 		SelectionStrategy:   rs.settings.SelectionStrategy,
+		AlertTitle:          alertTitle,
 		ExtraWhitelist:      append([]string{}, rs.settings.ExtraWhitelist...),
 		PanelDefaultLimitIP: make(map[string]int, len(rs.settings.PanelDefaultLimitIP)),
 		PanelBanMinutes:     make(map[string]int, len(rs.settings.PanelBanMinutes)),
@@ -348,6 +357,17 @@ func (rs *RuntimeState) SetStrategy(strategy string) error {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	rs.settings.SelectionStrategy = strategy
+	return rs.saveLocked()
+}
+
+func (rs *RuntimeState) SetAlertTitle(title string) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = "محدودیت کاربر"
+	}
+	rs.settings.AlertTitle = title
 	return rs.saveLocked()
 }
 

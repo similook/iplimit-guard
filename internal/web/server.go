@@ -649,6 +649,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			"ok":                 true,
 			"ban_minutes":        dyn.BanMinutes,
 			"selection_strategy": dyn.SelectionStrategy,
+			"alert_title":        dyn.AlertTitle,
 			"scan_interval_sec":  scanSec,
 			"default_limit_ip":   s.cfg.Panel.DefaultLimitIP,
 			"bot_token":          s.cfg.Hub.BotToken,
@@ -667,6 +668,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			BanMinutes        int    `json:"ban_minutes"`
 			SelectionStrategy string `json:"selection_strategy"`
+			AlertTitle        string `json:"alert_title"`
 			ScanIntervalSec   int    `json:"scan_interval_sec"`
 			DefaultLimitIP    int    `json:"default_limit_ip"`
 			BotToken          string `json:"bot_token"`
@@ -688,6 +690,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.SelectionStrategy == "ban_newest" || req.SelectionStrategy == "ban_oldest" {
 			_ = s.state.SetStrategy(req.SelectionStrategy)
+		}
+		if strings.TrimSpace(req.AlertTitle) != "" {
+			_ = s.state.SetAlertTitle(req.AlertTitle)
 		}
 
 		adminIDs := parseCSVInt64(req.AdminChatIDs)

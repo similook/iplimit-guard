@@ -52,6 +52,7 @@ const I18N = {
     test_bot: "تست ارسال پیام",
     bot_token: "توکن ربات تلگرام (@BotFather)",
     admin_ids: "آیدی عددی ادمین‌ها (با کاما جدا کنید)",
+    alert_title: "عنوان پیام‌های ربات (مثلاً محدودیت کاربر)",
     bot_proxy: "پروکسی / لینک کانفیگ ربات (اختیاری)",
     global_rules: "تنظیمات کلی آی‌پی لیمیت و پنل",
     rules_card_title: "⏱ قوانین تست، مدت قطعی و انتخاب آی‌پی (اعمال خودکار روی همه پنل‌ها)",
@@ -148,6 +149,7 @@ const I18N = {
     test_bot: "Send Test Message",
     bot_token: "Telegram Bot Token (@BotFather)",
     admin_ids: "Admin Numeric Chat IDs (comma-separated)",
+    alert_title: "Bot Alert Title (e.g. محدودیت کاربر)",
     bot_proxy: "Bot Proxy / Config Link (optional)",
     global_rules: "Global IP Limit & Panel Credentials",
     rules_card_title: "⏱ Test Interval, Ban Duration & IP Selection Policy (Syncs to All Panels)",
@@ -426,6 +428,7 @@ async function loadSettings() {
   const d = await api("settings");
   $("set-bot-token").value = d.bot_token || "";
   $("set-admin-ids").value = d.admin_chat_ids || "";
+  $("set-alert-title").value = d.alert_title || "محدودیت کاربر";
   $("set-bot-proxy").value = d.bot_proxy_url || "";
   $("set-ban-mins").value = d.ban_minutes || 10;
   const mins = Math.max(0.5, Math.round(((d.scan_interval_sec || 60) / 60) * 10) / 10);
@@ -611,6 +614,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         body: JSON.stringify({
           bot_token: $("set-bot-token").value,
           admin_chat_ids: $("set-admin-ids").value,
+          alert_title: $("set-alert-title").value,
           bot_proxy_url: $("set-bot-proxy").value,
           ban_minutes: parseInt($("set-ban-mins").value, 10) || 10,
           scan_interval_sec: scanSec,

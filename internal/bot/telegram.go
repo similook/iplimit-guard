@@ -281,18 +281,26 @@ func (b *Bot) NotifyViolation(ev models.ViolationEvent) {
 		fmt.Fprintf(&bannedBuf, "• <code>%s</code>\n", html.EscapeString(ip))
 	}
 
+	title := "محدودیت کاربر"
+	if b.state != nil {
+		if custom := strings.TrimSpace(b.state.Get().AlertTitle); custom != "" {
+			title = custom
+		}
+	}
+
 	text := fmt.Sprintf(
-		"🚨 <b>گزارش تخلف آی‌پی لیمیت</b>\n"+
+		"🚨 <b>گزارش تخلف %s</b>\n"+
 			"━━━━━━━━━━━━━━━━━━\n"+
 			"🖥 <b>پنل:</b> %s\n"+
 			"👤 <b>نام کانفیگ:</b> <code>%s</code>\n"+
 			"🆔 <b>شناسه (UID):</b>\n<code>%s</code>\n"+
-			"📊 <b>سقف مجاز:</b> %d آی‌پی | <b>متصل:</b> %d آی‌پی\n"+
-			"⚠️ <b>تعداد آی‌پی غیرمجاز:</b> <b>%d آی‌پی</b>\n\n"+
+			"📊 <b>سقف مجاز:</b> %d کاربر | <b>متصل:</b> %d کاربر\n"+
+			"⚠️ <b>تعداد غیرمجاز:</b> <b>%d</b>\n\n"+
 			"✅ <b>آی‌پی مجاز (متصل ماند):</b>\n%s\n"+
 			"🚫 <b>آی‌پی‌های مسدودشده:</b>\n%s\n"+
 			"⏱ <b>مدت مسدودی:</b> %d دقیقه\n"+
 			"🔄 <i>پس از اتمام زمان، خودکار ریست و مجدداً تست می‌شود.</i>",
+		html.EscapeString(title),
 		html.EscapeString(ev.PanelName),
 		html.EscapeString(ev.Email),
 		html.EscapeString(uidDisplay),
@@ -601,14 +609,20 @@ func (b *Bot) sendMainMenu(ctx context.Context, chatID int64) {
 		stratText = "بن شدن آی‌پی‌های قدیمی‌تر"
 	}
 
+	menuTitle := strings.TrimSpace(dyn.AlertTitle)
+	if menuTitle == "" {
+		menuTitle = "محدودیت کاربر"
+	}
+
 	text := fmt.Sprintf(
-		"🛡 <b>پنل مدیریت مرکزی آی‌پی لیمیت (Multi-Panel)</b>\n"+
+		"🛡 <b>پنل مدیریت مرکزی %s</b>\n"+
 			"━━━━━━━━━━━━━━━━━━\n"+
 			"📡 <b>سرورها و پنل‌های متصل:</b> %d سرور\n"+
 			"🚫 <b>آی‌پی‌های مسدود فعلی:</b> %d آی‌پی\n"+
 			"⏱ <b>مدت مسدودی:</b> %d دقیقه\n"+
 			"🔀 <b>سیاست:</b> %s\n\n"+
 			"از دکمه‌های زیر برای مدیریت استفاده کنید:",
+		html.EscapeString(menuTitle),
 		len(agents),
 		len(bans),
 		dyn.BanMinutes,
