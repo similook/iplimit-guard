@@ -383,20 +383,28 @@ func (e *IPSetEnforcer) ActiveCount() int {
 	}
 
 	countSet := func(name string) int {
-		out, err := runCmd(3*time.Second, "ipset", "list", name, "-t")
+		// Use full `ipset list <name>` (not `-t`) because kernel `-t` returns `set->elements`
+		// which lags behind actual entry expiration until kernel GC sweeps the hash table,
+		// whereas iterating `Members:` skips expired entries immediately.
+		out, err := runCmd(3*time.Second, "ipset", "list", name)
 		if err != nil {
 			return 0
 		}
+		inMembers := false
+		count := 0
 		for _, line := range strings.Split(out, "\n") {
 			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "Number of entries:") {
-				numStr := strings.TrimSpace(strings.TrimPrefix(line, "Number of entries:"))
-				if n, convErr := strconv.Atoi(numStr); convErr == nil {
-					return n
+			if !inMembers {
+				if line == "Members:" {
+					inMembers = true
 				}
+				continue
+			}
+			if line != "" {
+				count++
 			}
 		}
-		return 0
+		return count
 	}
 
 	total := countSet(e.setV4)

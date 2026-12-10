@@ -217,7 +217,7 @@ func (c *Client) ReportViolation(ctx context.Context, ev models.ViolationEvent, 
 // commands in <50ms as soon as they are published.
 func (c *Client) RunPollLoop(ctx context.Context, onCommand func(models.EnforcerCommand)) {
 	var since uint64 = 0
-	initialized := false
+	bootID := ""
 
 	for {
 		select {
@@ -226,16 +226,12 @@ func (c *Client) RunPollLoop(ctx context.Context, onCommand func(models.Enforcer
 		default:
 		}
 
-		u := fmt.Sprintf("%s/api/v1/poll?group=%s&since=%d",
+		u := fmt.Sprintf("%s/api/v1/poll?group=%s&since=%d&boot=%s",
 			c.baseURL,
 			url.QueryEscape(c.targetGroup),
 			since,
+			url.QueryEscape(bootID),
 		)
-		if !initialized {
-			// On very first connect, pass a high seq probe? No: passing since=0 fetches recent active bans
-			// so a freshly started Iran Enforcer immediately catches up on recent bans!
-			initialized = true
-		}
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
@@ -280,7 +276,14 @@ func (c *Client) RunPollLoop(ctx context.Context, onCommand func(models.Enforcer
 		}
 
 		c.setSettings(pr.Settings)
-		if pr.LatestSeq > since {
+		if pr.BootID != "" && pr.BootID != bootID {
+			// Initial sync or Hub restarted: reset cursor cleanly to Hub's live seq
+			bootID = pr.BootID
+			since = pr.LatestSeq
+		} else if pr.LatestSeq < since {
+			// Backward-compatible fallback if talking to a Hub without BootID that restarted
+			since = pr.LatestSeq
+		} else if pr.LatestSeq > since {
 			since = pr.LatestSeq
 		}
 		for _, cmd := range pr.Commands {

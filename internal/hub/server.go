@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -25,6 +27,7 @@ const maxCommandHistory = 512
 type Server struct {
 	listenAddr  string
 	secretToken string
+	bootID      string
 	state       *config.RuntimeState
 
 	mu               sync.Mutex
@@ -52,6 +55,7 @@ type eventBanRef struct {
 }
 
 type PollResponse struct {
+	BootID    string                   `json:"boot_id,omitempty"`
 	LatestSeq uint64                   `json:"latest_seq"`
 	Commands  []models.EnforcerCommand `json:"commands"`
 	Settings  models.DynamicSettings   `json:"settings"`
@@ -61,11 +65,13 @@ func NewServer(listenAddr, secretToken string, state *config.RuntimeState) *Serv
 	return &Server{
 		listenAddr:   listenAddr,
 		secretToken:  secretToken,
+		bootID:       fmt.Sprintf("%d", time.Now().UnixNano()),
 		state:        state,
 		agents:       make(map[string]models.AgentHeartbeat),
 		activeBans:   make(map[string]models.ActiveBan),
 		eventIPs:     make(map[string]eventBanRef),
 		protectedIPs: make(map[string]struct{}),
+		seq:          1,
 		waiters:      make(map[chan struct{}]struct{}),
 	}
 }
@@ -182,6 +188,22 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	group := strings.TrimSpace(r.URL.Query().Get("group"))
 	sinceStr := strings.TrimSpace(r.URL.Query().Get("since"))
 	since, _ := strconv.ParseUint(sinceStr, 10, 64)
+	clientBoot := strings.TrimSpace(r.URL.Query().Get("boot"))
+
+	// On initial Enforcer startup (since == 0) or after Hub restart (boot mismatch),
+	// NEVER replay expired historical commands from s.commands; instead return a clean
+	// live snapshot built strictly from currently active bans (with exact remaining TTL)
+	// and current protected whitelist IPs.
+	if since == 0 || (clientBoot != "" && clientBoot != s.bootID) {
+		cmds, latest := s.buildInitialSnapshot(group)
+		writeJSON(w, PollResponse{
+			BootID:    s.bootID,
+			LatestSeq: latest,
+			Commands:  cmds,
+			Settings:  s.state.Get(),
+		})
+		return
+	}
 
 	cmds, latest := s.collectCommandsSince(group, since)
 	if len(cmds) == 0 {
@@ -201,6 +223,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, PollResponse{
+		BootID:    s.bootID,
 		LatestSeq: latest,
 		Commands:  cmds,
 		Settings:  s.state.Get(),
@@ -499,18 +522,113 @@ func (s *Server) ManualBan(ip, targetGroup string, minutes int, reason string) {
 func (s *Server) SecretToken() string { return s.secretToken }
 func (s *Server) ListenAddr() string  { return s.listenAddr }
 
+func (s *Server) buildInitialSnapshot(group string) ([]models.EnforcerCommand, uint64) {
+	dyn := s.state.Get()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	now := time.Now()
+	nowUnix := now.Unix()
+	var cmds []models.EnforcerCommand
+
+	// 1. Sync current protected IPs (auto-discovered + manual whitelist)
+	protSet := make(map[string]struct{}, len(s.protectedIPs)+len(dyn.ExtraWhitelist))
+	for ip := range s.protectedIPs {
+		if ip != "" {
+			protSet[ip] = struct{}{}
+		}
+	}
+	for _, ip := range dyn.ExtraWhitelist {
+		ip = strings.TrimSpace(ip)
+		if ip != "" {
+			protSet[ip] = struct{}{}
+		}
+	}
+	if len(protSet) > 0 {
+		protList := make([]string, 0, len(protSet))
+		for ip := range protSet {
+			protList = append(protList, ip)
+		}
+		sort.Strings(protList)
+		cmds = append(cmds, models.EnforcerCommand{
+			Seq:         s.seq,
+			Action:      "sync_whitelist",
+			IPs:         protList,
+			TargetGroup: "*",
+			CreatedAt:   nowUnix,
+		})
+	}
+
+	// 2. Send ONLY currently active, non-expired bans matching this group with exact remaining TTL
+	for ip, b := range s.activeBans {
+		if now.After(b.ExpiresAt) {
+			delete(s.activeBans, ip)
+			continue
+		}
+		if b.TargetGroup != "" && b.TargetGroup != "*" && group != "" && b.TargetGroup != group {
+			continue
+		}
+		rem := int(math.Ceil(b.ExpiresAt.Sub(now).Seconds()))
+		if rem < 5 {
+			continue
+		}
+		cmds = append(cmds, models.EnforcerCommand{
+			Seq:         s.seq,
+			Action:      "ban",
+			IPs:         []string{b.IP},
+			DurationSec: rem,
+			Reason:      b.PanelName + ":" + b.Email,
+			TargetGroup: b.TargetGroup,
+			CreatedAt:   nowUnix,
+		})
+	}
+
+	return cmds, s.seq
+}
+
 func (s *Server) collectCommandsSince(group string, since uint64) ([]models.EnforcerCommand, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := time.Now()
+	nowUnix := now.Unix()
 	var matched []models.EnforcerCommand
 	for _, c := range s.commands {
 		if c.Seq <= since {
 			continue
 		}
-		if c.TargetGroup == "" || c.TargetGroup == "*" || group == "" || c.TargetGroup == group {
-			matched = append(matched, c)
+		if c.TargetGroup != "" && c.TargetGroup != "*" && group != "" && c.TargetGroup != group {
+			continue
 		}
+		if c.Action == "ban" {
+			// Skip already-expired bans and filter out IPs that were already unbanned
+			if c.CreatedAt+int64(c.DurationSec)-nowUnix < 5 {
+				continue
+			}
+			liveIPs := make([]string, 0, len(c.IPs))
+			minRem := c.DurationSec
+			for _, ip := range c.IPs {
+				if ab, ok := s.activeBans[ip]; ok && now.Before(ab.ExpiresAt) {
+					rem := int(math.Ceil(ab.ExpiresAt.Sub(now).Seconds()))
+					if rem >= 5 {
+						liveIPs = append(liveIPs, ip)
+						if rem < minRem {
+							minRem = rem
+						}
+					}
+				}
+			}
+			if len(liveIPs) == 0 {
+				continue
+			}
+			cp := c
+			cp.IPs = liveIPs
+			cp.DurationSec = minRem
+			matched = append(matched, cp)
+			continue
+		}
+		matched = append(matched, c)
 	}
 	return matched, s.seq
 }
@@ -533,6 +651,7 @@ func (s *Server) pruneExpired() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
+	nowUnix := now.Unix()
 	for ip, b := range s.activeBans {
 		if now.After(b.ExpiresAt) {
 			delete(s.activeBans, ip)
@@ -542,6 +661,17 @@ func (s *Server) pruneExpired() {
 		if now.Sub(ref.CreatedAt) > 24*time.Hour {
 			delete(s.eventIPs, id)
 		}
+	}
+	// Also prune expired "ban" commands from history so stale bans never accumulate
+	if len(s.commands) > 0 {
+		kept := s.commands[:0]
+		for _, c := range s.commands {
+			if c.Action == "ban" && c.CreatedAt+int64(c.DurationSec) <= nowUnix {
+				continue
+			}
+			kept = append(kept, c)
+		}
+		s.commands = kept
 	}
 }
 

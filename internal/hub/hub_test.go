@@ -2,6 +2,8 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -99,6 +101,137 @@ func TestHubEndToEndViolationAndLongPoll(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for instant unban command")
+	}
+}
+
+func TestInitialPollDoesNotReplayExpiredBans(t *testing.T) {
+	tmpState := filepath.Join(t.TempDir(), "state.json")
+	state := config.NewRuntimeState(tmpState, 10, "ban_newest", nil)
+	srv := NewServer("127.0.0.1:0", "secret", state)
+
+	// Simulate 50 historical violations that already expired hours ago
+	past := time.Now().Add(-2 * time.Hour)
+	for i := 1; i <= 50; i++ {
+		ip := fmt.Sprintf("198.51.100.%d", i)
+		srv.ProcessViolation(models.ViolationEvent{
+			EventID:     fmt.Sprintf("old-%d", i),
+			PanelID:     "v12",
+			PanelName:   "v12",
+			TargetGroup: "kharej",
+			Email:       fmt.Sprintf("user-%d", i),
+			BannedIPs:   []string{ip},
+			BanMinutes:  10,
+			BanSeconds:  600,
+		}, false)
+		// Backdate both activeBans and s.commands so they are expired
+		srv.mu.Lock()
+		b := srv.activeBans[ip]
+		b.BannedAt = past
+		b.ExpiresAt = past.Add(10 * time.Minute)
+		srv.activeBans[ip] = b
+		srv.commands[len(srv.commands)-1].CreatedAt = past.Unix()
+		srv.mu.Unlock()
+	}
+
+	// Add 1 currently active violation with ~120s left
+	srv.ProcessViolation(models.ViolationEvent{
+		EventID:     "live-1",
+		PanelID:     "v12",
+		PanelName:   "v12",
+		TargetGroup: "kharej",
+		Email:       "active-user",
+		BannedIPs:   []string{"203.0.113.77"},
+		BanMinutes:  2,
+		BanSeconds:  120,
+	}, false)
+
+	// Add 1 active violation in a DIFFERENT group ("podev") that must NOT be sent to "kharej"
+	srv.ProcessViolation(models.ViolationEvent{
+		EventID:     "other-group",
+		PanelID:     "podev",
+		PanelName:   "podev",
+		TargetGroup: "podev",
+		Email:       "podev-user",
+		BannedIPs:   []string{"203.0.113.88"},
+		BanMinutes:  10,
+		BanSeconds:  600,
+	}, false)
+
+	// Fresh Enforcer connects with since=0 (exact scenario that caused 86 phantom bans on Iran-node-1/2!)
+	ts := httptest.NewServer(srv.authMiddleware(srv.handlePoll))
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"?group=kharej&since=0", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	var pr PollResponse
+	if err := json.NewDecoder(resp.Body).Decode(&pr); err != nil {
+		t.Fatal(err)
+	}
+
+	if pr.BootID == "" {
+		t.Fatalf("expected non-empty boot_id")
+	}
+	if pr.LatestSeq < 1 {
+		t.Fatalf("expected LatestSeq >= 1, got %d", pr.LatestSeq)
+	}
+
+	var banCmds []models.EnforcerCommand
+	for _, c := range pr.Commands {
+		if c.Action == "ban" {
+			banCmds = append(banCmds, c)
+		}
+	}
+	if len(banCmds) != 1 {
+		t.Fatalf("expected exactly 1 live ban in initial snapshot, got %d: %+v", len(banCmds), banCmds)
+	}
+	if len(banCmds[0].IPs) != 1 || banCmds[0].IPs[0] != "203.0.113.77" {
+		t.Fatalf("unexpected banned IP in snapshot: %+v", banCmds[0].IPs)
+	}
+	if banCmds[0].DurationSec < 110 || banCmds[0].DurationSec > 120 {
+		t.Fatalf("expected remaining TTL ~120s, got %d", banCmds[0].DurationSec)
+	}
+
+	// Verify incremental collectCommandsSince also skips expired bans
+	incCmds, _ := srv.collectCommandsSince("kharej", 1)
+	incBans := 0
+	for _, c := range incCmds {
+		if c.Action == "ban" {
+			incBans++
+		}
+	}
+	if incBans != 1 {
+		t.Fatalf("expected collectCommandsSince to skip all 50 expired bans and return 1, got %d", incBans)
+	}
+
+	// Verify Hub restart (mismatched boot ID with high since) immediately resets cursor cleanly
+	req2, _ := http.NewRequest(http.MethodGet, ts.URL+"?group=kharej&since=99999&boot=old-boot-id", nil)
+	req2.Header.Set("Authorization", "Bearer secret")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	var pr2 PollResponse
+	if err := json.NewDecoder(resp2.Body).Decode(&pr2); err != nil {
+		t.Fatal(err)
+	}
+	if pr2.BootID != pr.BootID || pr2.LatestSeq != pr.LatestSeq {
+		t.Fatalf("expected boot mismatch resync to return latest seq %d & boot %s, got %+v", pr.LatestSeq, pr.BootID, pr2)
+	}
+
+	// Verify pruneExpired cleans dead ban commands out of s.commands
+	srv.pruneExpired()
+	srv.mu.Lock()
+	remainingCmds := len(srv.commands)
+	srv.mu.Unlock()
+	if remainingCmds != 2 {
+		t.Fatalf("expected pruneExpired to keep only 2 non-expired ban commands, got %d", remainingCmds)
 	}
 }
 
