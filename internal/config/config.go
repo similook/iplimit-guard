@@ -302,6 +302,10 @@ func (rs *RuntimeState) saveLocked() error {
 	return os.Rename(tmp, rs.path)
 }
 
+func (rs *RuntimeState) Path() string {
+	return rs.path
+}
+
 func (rs *RuntimeState) Get() models.DynamicSettings {
 	rs.mu.RLock()
 	defer rs.mu.RUnlock()

@@ -91,6 +91,7 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc(prefix+"/api/whitelist", s.requireAuth(s.handleWhitelist))
 	mux.HandleFunc(prefix+"/api/settings", s.requireAuth(s.handleSettings))
 	mux.HandleFunc(prefix+"/api/bot/test", s.requireAuth(s.handleBotTest))
+	mux.HandleFunc(prefix+"/api/reset", s.requireAuth(s.handleReset))
 
 	// Static SPA UI serving (with no-cache so browser always loads latest UI after updates)
 	uiHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -595,6 +596,25 @@ func (s *Server) handleManualBan(w http.ResponseWriter, r *http.Request) {
 	}
 	s.hubSrv.ManualBan(req.IP, req.TargetGroup, req.Minutes, req.Reason)
 	writeJSON(w, map[string]any{"ok": true})
+}
+
+func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	bansCleared, violationsCleared := s.hubSrv.FullReset()
+	if s.onUnban != nil {
+		s.onUnban(nil, true)
+	}
+	if s.tgBot != nil {
+		s.tgBot.NotifyAdminHTML("🔄 <b>ریست کامل برنامه از پنل وب</b>\nتمام مسدودی‌ها، گزارش‌های موقت و وضعیت فایروال تمام سرورها و نودها ریست شد.")
+	}
+	writeJSON(w, map[string]any{
+		"ok":                 true,
+		"bans_cleared":       bansCleared,
+		"violations_cleared": violationsCleared,
+	})
 }
 
 func (s *Server) handleWhitelist(w http.ResponseWriter, r *http.Request) {

@@ -69,16 +69,17 @@ type EnforcerCommand struct {
 
 // AgentHeartbeat reports status of each connected Panel or Iran Tunnel Enforcer to the Hub.
 type AgentHeartbeat struct {
-	AgentID       string   `json:"agent_id"`
-	AgentName     string   `json:"agent_name"`
-	Role          string   `json:"role"` // "panel+enforcer", "hub+panel", "enforcer"
-	TargetGroup   string   `json:"target_group"`
-	PanelVersion  string   `json:"panel_version,omitempty"`
-	OnlineUsers   int      `json:"online_users"`
-	ActiveBans    int      `json:"active_bans"`
-	XrayAPIOK     bool     `json:"xray_api_ok"`
-	ProtectedIPs  []string `json:"protected_ips,omitempty"` // Auto-discovered server/outbound IPs to merge into global whitelist
-	LastSeenUnix  int64    `json:"last_seen_unix"`
+	AgentID       string      `json:"agent_id"`
+	AgentName     string      `json:"agent_name"`
+	Role          string      `json:"role"` // "panel+enforcer", "hub+panel", "enforcer"
+	TargetGroup   string      `json:"target_group"`
+	PanelVersion  string      `json:"panel_version,omitempty"`
+	OnlineUsers   int         `json:"online_users"`
+	ActiveBans    int         `json:"active_bans"`
+	ActiveBanList []ActiveBan `json:"active_ban_list,omitempty"` // Live non-expired bans on this panel (keeps Hub Bans list 100% in sync!)
+	XrayAPIOK     bool        `json:"xray_api_ok"`
+	ProtectedIPs  []string    `json:"protected_ips,omitempty"` // Auto-discovered server/outbound IPs to merge into global whitelist
+	LastSeenUnix  int64       `json:"last_seen_unix"`
 }
 
 // RegisteredServer represents a server/panel explicitly added or managed from the Web Panel.

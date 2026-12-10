@@ -10,6 +10,9 @@ const I18N = {
     nav_settings: "تنظیمات و ربات",
     logout: "خروج",
     refresh: "بروزرسانی",
+    reset_system: "🔄 ریست برنامه",
+    reset_confirm: "آیا مطمئن هستید؟ تمام مسدودی‌های فعال، فایروال نودها و گزارش تخلف‌های اخیر روی همه سرورها ریست می‌شوند (تنظیمات و سرورها حفظ می‌شوند).",
+    reset_ok: "ریست کامل با موفقیت انجام شد و به تمام سرورها ارسال شد.",
     kpi_servers: "سرورهای آنلاین",
     kpi_users: "کاربران آنلاین",
     kpi_bans: "آی‌پی‌های مسدود فعال",
@@ -107,6 +110,9 @@ const I18N = {
     nav_settings: "Settings & Bot",
     logout: "Sign Out",
     refresh: "Refresh",
+    reset_system: "🔄 Reset System",
+    reset_confirm: "Are you sure? This will clear all active bans, flush firewall ipsets on all servers/nodes, and clear recent violation logs (settings and servers are preserved).",
+    reset_ok: "Full system reset completed across all servers.",
     kpi_servers: "Online Servers",
     kpi_users: "Online Users",
     kpi_bans: "Active Banned IPs",
@@ -533,6 +539,17 @@ document.addEventListener("DOMContentLoaded", async () => {
   };
   $("unban-all-btn").onclick = doUnbanAll;
   $("ov-unban-all-btn").onclick = doUnbanAll;
+
+  $("reset-system-btn").onclick = async () => {
+    if (!confirm(t("reset_confirm"))) return;
+    try {
+      await api("reset", { method: "POST" });
+      toast(t("reset_ok"));
+      loadCurrentTab();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
 
   $("ov-unban-form").onsubmit = async (e) => {
     e.preventDefault();

@@ -61,6 +61,7 @@ type banEntry struct {
 	BannedAt  int64
 	ExpiresAt int64
 	Email     string
+	UID       string
 }
 
 // Allowlist evaluates whether an IP is protected/whitelisted.
@@ -343,6 +344,7 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 				BannedAt:  now,
 				ExpiresAt: now + banSeconds,
 				Email:     email,
+				UID:       client.UID,
 			}
 			// Remove banned IP from active userSessions; once its 10m ban expires,
 			// if it reconnects with fresh traffic it will be added fresh and re-tested!
@@ -384,11 +386,37 @@ func (e *Engine) ClearBans(ips []string) {
 	}
 }
 
-// ClearAllBans clears all active ban suppression entries.
+// ClearAllBans clears all active ban suppression entries and resets session tracking.
 func (e *Engine) ClearAllBans() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.activeBans = make(map[string]banEntry)
+	e.sessions = make(map[string]map[string]*ipSession)
+}
+
+// ActiveBans returns all currently non-expired bans tracked by this Panel engine.
+func (e *Engine) ActiveBans() []models.ActiveBan {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := time.Now().Unix()
+	out := make([]models.ActiveBan, 0, len(e.activeBans))
+	for ip, b := range e.activeBans {
+		if now >= b.ExpiresAt {
+			delete(e.activeBans, ip)
+			continue
+		}
+		out = append(out, models.ActiveBan{
+			IP:          ip,
+			Email:       b.Email,
+			UID:         b.UID,
+			PanelID:     e.panelID,
+			PanelName:   e.panelName,
+			TargetGroup: e.targetGroup,
+			BannedAt:    time.Unix(b.BannedAt, 0),
+			ExpiresAt:   time.Unix(b.ExpiresAt, 0),
+		})
+	}
+	return out
 }
 
 // SyncScanInterval adjusts activeWindowSec and slotHoldSec dynamically when ScanInterval changes live.

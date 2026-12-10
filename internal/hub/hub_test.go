@@ -235,3 +235,98 @@ func TestInitialPollDoesNotReplayExpiredBans(t *testing.T) {
 	}
 }
 
+func TestBanPersistenceHeartbeatSyncAndFullReset(t *testing.T) {
+	tmpState := filepath.Join(t.TempDir(), "state.json")
+	state := config.NewRuntimeState(tmpState, 10, "ban_newest", nil)
+
+	srv1 := NewServer("127.0.0.1:0", "secret", state)
+	srv1.ProcessViolation(models.ViolationEvent{
+		EventID:     "ev-persist",
+		PanelID:     "podev",
+		PanelName:   "podev",
+		TargetGroup: "podev",
+		Email:       "ali",
+		BannedIPs:   []string{"198.51.100.99"},
+		BanMinutes:  10,
+		BanSeconds:  600,
+	}, true)
+
+	// Simulate Hub restart (new Server instance pointing to same state dir)
+	time.Sleep(5 * time.Millisecond)
+	srv2 := NewServer("127.0.0.1:0", "secret", state)
+	if srv2.CurrentSeq() <= srv1.CurrentSeq() {
+		t.Fatalf("expected monotonic seq across Hub restart: srv1=%d srv2=%d", srv1.CurrentSeq(), srv2.CurrentSeq())
+	}
+
+	bans := srv2.ListActiveBans()
+	if len(bans) != 1 || bans[0].IP != "198.51.100.99" {
+		t.Fatalf("expected persisted ban to survive Hub restart, got %+v", bans)
+	}
+
+	// Simulate a panel heartbeat reporting an active ban not yet on Hub
+	now := time.Now()
+	srv2.RegisterHeartbeat(models.AgentHeartbeat{
+		AgentID:     "v12",
+		AgentName:   "v12",
+		Role:        "panel",
+		TargetGroup: "kharej",
+		ActiveBans:  1,
+		ActiveBanList: []models.ActiveBan{
+			{
+				IP:          "203.0.113.55",
+				Email:       "reza",
+				PanelID:     "v12",
+				PanelName:   "v12",
+				TargetGroup: "kharej",
+				BannedAt:    now,
+				ExpiresAt:   now.Add(5 * time.Minute),
+			},
+		},
+	})
+	if got := srv2.ListActiveBans(); len(got) != 2 {
+		t.Fatalf("expected 2 bans after heartbeat sync, got %d: %+v", len(got), got)
+	}
+
+	// FullReset should wipe all active bans, recent violations, agent counters, and publish unban_all
+	prevSeq := srv2.CurrentSeq()
+	bc, _ := srv2.FullReset()
+	if bc != 2 {
+		t.Fatalf("expected FullReset to clear 2 bans, got %d", bc)
+	}
+	if got := srv2.ListActiveBans(); len(got) != 0 {
+		t.Fatalf("expected 0 active bans after FullReset, got %+v", got)
+	}
+	for _, a := range srv2.ListAgents() {
+		if a.ActiveBans != 0 {
+			t.Fatalf("expected agent %s ActiveBans=0 after FullReset, got %d", a.AgentID, a.ActiveBans)
+		}
+	}
+	cmds, _ := srv2.collectCommandsSince("podev", prevSeq)
+	if len(cmds) != 1 || cmds[0].Action != "unban_all" {
+		t.Fatalf("expected unban_all command after FullReset, got %+v", cmds)
+	}
+
+	// Stale heartbeat carrying pre-reset ban must NOT re-add it after FullReset
+	srv2.RegisterHeartbeat(models.AgentHeartbeat{
+		AgentID:     "v12",
+		AgentName:   "v12",
+		Role:        "panel",
+		TargetGroup: "kharej",
+		ActiveBans:  1,
+		ActiveBanList: []models.ActiveBan{
+			{
+				IP:          "203.0.113.55",
+				Email:       "reza",
+				PanelID:     "v12",
+				PanelName:   "v12",
+				TargetGroup: "kharej",
+				BannedAt:    now.Add(-10 * time.Second),
+				ExpiresAt:   now.Add(5 * time.Minute),
+			},
+		},
+	})
+	if got := srv2.ListActiveBans(); len(got) != 0 {
+		t.Fatalf("expected stale pre-reset heartbeat NOT to re-add ban, got %+v", got)
+	}
+}
+

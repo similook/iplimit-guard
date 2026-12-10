@@ -8,6 +8,8 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,11 +30,14 @@ type Server struct {
 	listenAddr  string
 	secretToken string
 	bootID      string
+	bansFile    string
 	state       *config.RuntimeState
 
 	mu               sync.Mutex
 	agents           map[string]models.AgentHeartbeat // agent_id -> heartbeat
 	activeBans       map[string]models.ActiveBan      // ip -> ActiveBan
+	recentlyUnbanned map[string]time.Time             // ip -> unban timestamp (prevents stale heartbeat re-add)
+	lastUnbanAllAt   time.Time                        // prevents stale heartbeat re-add after UnbanAll/Reset
 	eventIPs         map[string]eventBanRef           // event_id -> group + ips (for 1-click Telegram unban)
 	recentViolations []models.ViolationEvent          // Ring buffer of last 100 violations for Web UI
 	protectedIPs     map[string]struct{}              // Union of all discovered server/tunnel IPs across agents
@@ -62,18 +67,33 @@ type PollResponse struct {
 }
 
 func NewServer(listenAddr, secretToken string, state *config.RuntimeState) *Server {
-	return &Server{
-		listenAddr:   listenAddr,
-		secretToken:  secretToken,
-		bootID:       fmt.Sprintf("%d", time.Now().UnixNano()),
-		state:        state,
-		agents:       make(map[string]models.AgentHeartbeat),
-		activeBans:   make(map[string]models.ActiveBan),
-		eventIPs:     make(map[string]eventBanRef),
-		protectedIPs: make(map[string]struct{}),
-		seq:          1,
-		waiters:      make(map[chan struct{}]struct{}),
+	bansFile := ""
+	if state != nil && strings.TrimSpace(state.Path()) != "" {
+		bansFile = filepath.Join(filepath.Dir(state.Path()), "active_bans.json")
 	}
+	// Monotonic UnixMilli sequence ensures that even after a Hub restart, s.seq is ALWAYS strictly
+	// greater than every connected client's previous `since` cursor (even older v2.1.0/v2.1.1 clients!),
+	// so no panel or enforcer node can ever miss an `unban` / `unban_all` / `ban` command after restart.
+	initSeq := uint64(time.Now().UnixMilli())
+	if initSeq < 1 {
+		initSeq = 1
+	}
+	s := &Server{
+		listenAddr:       listenAddr,
+		secretToken:      secretToken,
+		bootID:           fmt.Sprintf("%d", time.Now().UnixNano()),
+		bansFile:         bansFile,
+		state:            state,
+		agents:           make(map[string]models.AgentHeartbeat),
+		activeBans:       make(map[string]models.ActiveBan),
+		recentlyUnbanned: make(map[string]time.Time),
+		eventIPs:         make(map[string]eventBanRef),
+		protectedIPs:     make(map[string]struct{}),
+		seq:              initSeq,
+		waiters:          make(map[chan struct{}]struct{}),
+	}
+	s.loadActiveBans()
+	return s
 }
 
 func (s *Server) SetViolationHandler(fn func(models.ViolationEvent)) {
@@ -230,15 +250,46 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// RegisterHeartbeat records status of a local or remote agent and merges discovered tunnel/outbound IPs.
+// RegisterHeartbeat records status of a local or remote agent and merges discovered tunnel/outbound IPs
+// as well as any live non-expired panel bans so the Hub Bans list never falls out of sync after restarts.
 func (s *Server) RegisterHeartbeat(hb models.AgentHeartbeat) {
 	if hb.AgentID == "" {
 		return
 	}
-	hb.LastSeenUnix = time.Now().Unix()
+	now := time.Now()
+	hb.LastSeenUnix = now.Unix()
 
 	s.mu.Lock()
 	s.agents[hb.AgentID] = hb
+	bansChanged := false
+	for _, b := range hb.ActiveBanList {
+		ip := strings.TrimSpace(b.IP)
+		if ip == "" || now.After(b.ExpiresAt) {
+			continue
+		}
+		if !s.lastUnbanAllAt.IsZero() && !b.BannedAt.After(s.lastUnbanAllAt) {
+			continue
+		}
+		if unbanAt, ok := s.recentlyUnbanned[ip]; ok && now.Sub(unbanAt) < 30*time.Second {
+			continue
+		}
+		if existing, exists := s.activeBans[ip]; !exists || b.ExpiresAt.After(existing.ExpiresAt) {
+			if b.PanelID == "" {
+				b.PanelID = hb.AgentID
+			}
+			if b.PanelName == "" {
+				b.PanelName = hb.AgentName
+			}
+			if b.TargetGroup == "" {
+				b.TargetGroup = hb.TargetGroup
+			}
+			s.activeBans[ip] = b
+			bansChanged = true
+		}
+	}
+	if bansChanged {
+		s.saveActiveBansLocked()
+	}
 	newProtected := false
 	for _, ip := range hb.ProtectedIPs {
 		ip = strings.TrimSpace(ip)
@@ -286,6 +337,7 @@ func (s *Server) ProcessViolation(ev models.ViolationEvent, alreadyEnforcedLocal
 
 	s.mu.Lock()
 	for _, ip := range ev.BannedIPs {
+		delete(s.recentlyUnbanned, ip)
 		s.activeBans[ip] = models.ActiveBan{
 			IP:          ip,
 			Email:       ev.Email,
@@ -298,6 +350,7 @@ func (s *Server) ProcessViolation(ev models.ViolationEvent, alreadyEnforcedLocal
 			EventID:     ev.EventID,
 		}
 	}
+	s.saveActiveBansLocked()
 	if ev.EventID != "" {
 		s.eventIPs[ev.EventID] = eventBanRef{
 			TargetGroup: ev.TargetGroup,
@@ -339,9 +392,12 @@ func (s *Server) UnbanByEvent(eventID string) (ips []string, email, panelName st
 		s.mu.Unlock()
 		return nil, "", "", false
 	}
+	now := time.Now()
 	for _, ip := range ref.IPs {
 		delete(s.activeBans, ip)
+		s.recentlyUnbanned[ip] = now
 	}
+	s.saveActiveBansLocked()
 	s.mu.Unlock()
 
 	s.PublishCommand(models.EnforcerCommand{
@@ -361,6 +417,8 @@ func (s *Server) UnbanIP(ip string) bool {
 	s.mu.Lock()
 	ban, existed := s.activeBans[ip]
 	delete(s.activeBans, ip)
+	s.recentlyUnbanned[ip] = time.Now()
+	s.saveActiveBansLocked()
 	s.mu.Unlock()
 
 	group := "*"
@@ -380,6 +438,13 @@ func (s *Server) UnbanAll() int {
 	s.mu.Lock()
 	count := len(s.activeBans)
 	s.activeBans = make(map[string]models.ActiveBan)
+	s.lastUnbanAllAt = time.Now()
+	for id, a := range s.agents {
+		a.ActiveBans = 0
+		a.ActiveBanList = nil
+		s.agents[id] = a
+	}
+	s.saveActiveBansLocked()
 	s.mu.Unlock()
 
 	s.PublishCommand(models.EnforcerCommand{
@@ -387,6 +452,36 @@ func (s *Server) UnbanAll() int {
 		TargetGroup: "*",
 	})
 	return count
+}
+
+// FullReset cleanly resets all runtime state (active bans, violation logs, cached counters,
+// command buffer, and ipset/engine state across every connected server) while preserving
+// all configuration, registered servers, whitelist, bot credentials, and panel login.
+func (s *Server) FullReset() (bansCleared int, violationsCleared int) {
+	s.mu.Lock()
+	bansCleared = len(s.activeBans)
+	violationsCleared = len(s.recentViolations)
+	s.activeBans = make(map[string]models.ActiveBan)
+	s.eventIPs = make(map[string]eventBanRef)
+	s.recentViolations = nil
+	s.commands = nil
+	s.recentlyUnbanned = make(map[string]time.Time)
+	s.lastUnbanAllAt = time.Now()
+	for id, a := range s.agents {
+		a.ActiveBans = 0
+		a.ActiveBanList = nil
+		s.agents[id] = a
+	}
+	s.saveActiveBansLocked()
+	s.mu.Unlock()
+
+	// Dispatch unban_all (understood by ALL agent versions v2.0+) so every Panel and Iran Enforcer
+	// flushes its kernel ipset and resets its session/ban tracker immediately.
+	s.PublishCommand(models.EnforcerCommand{
+		Action:      "unban_all",
+		TargetGroup: "*",
+	})
+	return bansCleared, violationsCleared
 }
 
 func (s *Server) PublishCommand(cmd models.EnforcerCommand) {
@@ -498,6 +593,7 @@ func (s *Server) ManualBan(ip, targetGroup string, minutes int, reason string) {
 	now := time.Now()
 	durSec := minutes * 60
 	s.mu.Lock()
+	delete(s.recentlyUnbanned, ip)
 	s.activeBans[ip] = models.ActiveBan{
 		IP:          ip,
 		Email:       reason,
@@ -508,6 +604,7 @@ func (s *Server) ManualBan(ip, targetGroup string, minutes int, reason string) {
 		BannedAt:    now,
 		ExpiresAt:   now.Add(time.Duration(durSec) * time.Second),
 	}
+	s.saveActiveBansLocked()
 	s.mu.Unlock()
 
 	s.PublishCommand(models.EnforcerCommand{
@@ -652,9 +749,19 @@ func (s *Server) pruneExpired() {
 	defer s.mu.Unlock()
 	now := time.Now()
 	nowUnix := now.Unix()
+	changed := false
 	for ip, b := range s.activeBans {
 		if now.After(b.ExpiresAt) {
 			delete(s.activeBans, ip)
+			changed = true
+		}
+	}
+	if changed {
+		s.saveActiveBansLocked()
+	}
+	for ip, ts := range s.recentlyUnbanned {
+		if now.Sub(ts) > 2*time.Minute {
+			delete(s.recentlyUnbanned, ip)
 		}
 	}
 	for id, ref := range s.eventIPs {
@@ -672,6 +779,48 @@ func (s *Server) pruneExpired() {
 			kept = append(kept, c)
 		}
 		s.commands = kept
+	}
+}
+
+func (s *Server) loadActiveBans() {
+	if s.bansFile == "" {
+		return
+	}
+	data, err := os.ReadFile(s.bansFile)
+	if err != nil {
+		return
+	}
+	var list []models.ActiveBan
+	if err := json.Unmarshal(data, &list); err != nil {
+		return
+	}
+	now := time.Now()
+	for _, b := range list {
+		if b.IP != "" && now.Before(b.ExpiresAt) {
+			s.activeBans[b.IP] = b
+		}
+	}
+}
+
+func (s *Server) saveActiveBansLocked() {
+	if s.bansFile == "" {
+		return
+	}
+	now := time.Now()
+	list := make([]models.ActiveBan, 0, len(s.activeBans))
+	for _, b := range s.activeBans {
+		if now.Before(b.ExpiresAt) {
+			list = append(list, b)
+		}
+	}
+	data, err := json.Marshal(list)
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(s.bansFile), 0o750)
+	tmp := s.bansFile + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err == nil {
+		_ = os.Rename(tmp, s.bansFile)
 	}
 }
 

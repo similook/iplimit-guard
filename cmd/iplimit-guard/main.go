@@ -26,7 +26,7 @@ import (
 	"iplimit-guard/internal/web"
 )
 
-const version = "2.1.2"
+const version = "2.1.3"
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -416,24 +416,30 @@ func runDaemon(args []string) {
 		go func() {
 			sendHB := func() {
 				activeBans := 0
+				var activeBanList []models.ActiveBan
 				if enforcer != nil {
 					activeBans = enforcer.ActiveCount()
-				} else if engine != nil {
-					activeBans = engine.ActiveBanCount()
+				}
+				if engine != nil {
+					activeBanList = engine.ActiveBans()
+					if enforcer == nil {
+						activeBans = len(activeBanList)
+					}
 				}
 				pVer, _ := lastPanelVer.Load().(string)
 				prot, _ := latestProtected.Load().([]string)
 
 				hb := models.AgentHeartbeat{
-					AgentID:      cfg.AgentID,
-					AgentName:    cfg.AgentName,
-					Role:         describeRoles(cfg.Roles),
-					TargetGroup:  cfg.TargetGroup,
-					PanelVersion: pVer,
-					OnlineUsers:  int(lastOnlineUsers.Load()),
-					ActiveBans:   activeBans,
-					XrayAPIOK:    lastXrayOK.Load(),
-					ProtectedIPs: prot,
+					AgentID:       cfg.AgentID,
+					AgentName:     cfg.AgentName,
+					Role:          describeRoles(cfg.Roles),
+					TargetGroup:   cfg.TargetGroup,
+					PanelVersion:  pVer,
+					OnlineUsers:   int(lastOnlineUsers.Load()),
+					ActiveBans:    activeBans,
+					ActiveBanList: activeBanList,
+					XrayAPIOK:     lastXrayOK.Load(),
+					ProtectedIPs:  prot,
 				}
 
 				if hubSrv != nil {
