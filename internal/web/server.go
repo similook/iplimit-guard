@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -382,6 +383,20 @@ func (s *Server) handleServers(w http.ResponseWriter, r *http.Request) {
 		for _, v := range byID {
 			list = append(list, v)
 		}
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].OnlineUsers != list[j].OnlineUsers {
+				return list[i].OnlineUsers > list[j].OnlineUsers
+			}
+			if list[i].Online != list[j].Online {
+				return list[i].Online
+			}
+			ni := strings.ToLower(list[i].AgentName)
+			nj := strings.ToLower(list[j].AgentName)
+			if ni != nj {
+				return ni < nj
+			}
+			return list[i].AgentID < list[j].AgentID
+		})
 		writeJSON(w, map[string]any{"ok": true, "servers": list})
 
 	case http.MethodPost:
