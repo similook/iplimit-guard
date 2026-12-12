@@ -3,7 +3,7 @@ set -euo pipefail
 
 # ==============================================================================
 # IPLimit-Guard <-> UserRenew CRM Bridge Patcher (Manual Admin Test Exemption)
-# Safely adds 1-click "10m / 30m Test Exemption" buttons to /root/UserRenew/xray_bot.py
+# Safely adds a 1-click "10m Test Exemption" button to /root/UserRenew/xray_bot.py
 # ==============================================================================
 
 BOT_FILE="/root/UserRenew/xray_bot.py"
@@ -96,14 +96,11 @@ if old_target not in src:
     sys.exit(1)
 src = src.replace(old_target, new_target, 1)
 
-# 2. Add 1-click inline buttons right on the client info card
+# 2. Add 1-click inline button (10m only) right on the client info card
 old_btn = 'markup.add(types.InlineKeyboardButton(f"📱 محدودیت آی‌پی: {limit_str}", callback_data="ign"))'
 new_btn = (
     'markup.add(types.InlineKeyboardButton(f"📱 محدودیت آی‌پی: {limit_str}", callback_data="ign"))\n'
-    '    markup.add(\n'
-    '        types.InlineKeyboardButton("🛡 معافیت تست ۱۰ دقیقه", callback_data="iplim_ex_10"),\n'
-    '        types.InlineKeyboardButton("🛡 معافیت ۳۰ دقیقه", callback_data="iplim_ex_30"),\n'
-    '    )'
+    '    markup.add(types.InlineKeyboardButton("🛡 معافیت تست ۱۰ دقیقه", callback_data="iplim_ex_10"))'
 )
 if old_btn not in src:
     print("[FAIL] Could not locate client card markup in xray_bot.py")
