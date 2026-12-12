@@ -460,6 +460,37 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, text string) {
 		_ = b.state.RemoveWhitelist(ip)
 		_ = b.sendMessage(ctx, chatID, fmt.Sprintf("🗑 آی‌پی <code>%s</code> از لیست سفید دستی حذف شد.", html.EscapeString(ip)), b.backMarkup())
 
+	case "/exempt":
+		if len(parts) < 2 {
+			_ = b.sendMessage(ctx, chatID, "💡 معافیت موقت یک کانفیگ برای تست (پیش‌فرض ۱۰ دقیقه):\n<code>/exempt نام_کانفیگ 10</code>\nیا با UUID:\n<code>/exempt UUID 10</code>", nil)
+			return
+		}
+		target := strings.TrimSpace(parts[1])
+		mins := 10
+		if len(parts) >= 3 {
+			if m, err := strconv.Atoi(parts[2]); err == nil && m >= 1 && m <= 1440 {
+				mins = m
+			}
+		}
+		_, unbanned, err := b.hubSrv.AddClientExemption(target, target, "Telegram Bot", mins)
+		if err != nil {
+			_ = b.sendMessage(ctx, chatID, "❌ خطا: "+html.EscapeString(err.Error()), b.backMarkup())
+			return
+		}
+		if len(unbanned) > 0 && b.onUnban != nil {
+			b.onUnban(unbanned, false)
+		}
+		_ = b.sendMessage(ctx, chatID, fmt.Sprintf("🛡 کانفیگ <code>%s</code> به مدت <b>%d دقیقه</b> از محدودیت کاربر معاف شد.\n✅ با خیال راحت تست کنید؛ پس از %d دقیقه خودکار مجدد فعال می‌شود.", html.EscapeString(target), mins, mins), b.backMarkup())
+
+	case "/unexempt":
+		if len(parts) < 2 {
+			_ = b.sendMessage(ctx, chatID, "💡 لغو معافیت موقت کانفیگ:\n<code>/unexempt نام_کانفیگ</code>", nil)
+			return
+		}
+		target := strings.TrimSpace(parts[1])
+		_ = b.hubSrv.RemoveClientExemption(target)
+		_ = b.sendMessage(ctx, chatID, fmt.Sprintf("🗑 معافیت موقت کانفیگ <code>%s</code> لغو شد.", html.EscapeString(target)), b.backMarkup())
+
 	default:
 		b.sendMainMenu(ctx, chatID)
 	}

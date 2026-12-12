@@ -114,6 +114,7 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("/api/v1/heartbeat", s.authMiddleware(s.handleHeartbeat))
 	mux.HandleFunc("/api/v1/violation", s.authMiddleware(s.handleViolation))
 	mux.HandleFunc("/api/v1/poll", s.authMiddleware(s.handlePoll))
+	mux.HandleFunc("/api/v1/exempt", s.authMiddleware(s.handleExempt))
 
 	s.httpSrv = &http.Server{
 		Addr:              s.listenAddr,
@@ -248,6 +249,164 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		Commands:  cmds,
 		Settings:  s.state.Get(),
 	})
+}
+
+// handleExempt provides an authenticated Hub API for external bots (e.g. UserRenew CRM)
+// to grant or revoke temporary IP-limit exemptions for a config during admin testing.
+func (s *Server) handleExempt(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		dyn := s.state.Get()
+		now := time.Now().Unix()
+		type exemptDTO struct {
+			models.ClientExemption
+			RemainingSec int64 `json:"remaining_sec"`
+		}
+		items := make([]exemptDTO, 0, len(dyn.ClientExemptions))
+		for _, ex := range dyn.ClientExemptions {
+			rem := ex.ExpiresAt - now
+			if rem < 0 {
+				rem = 0
+			}
+			items = append(items, exemptDTO{ClientExemption: ex, RemainingSec: rem})
+		}
+		writeJSON(w, map[string]any{"ok": true, "exemptions": items})
+
+	case http.MethodPost:
+		var req struct {
+			Action  string `json:"action"` // optional "add" (default) or "remove"
+			Key     string `json:"key"`
+			Email   string `json:"email"`
+			UID     string `json:"uid"`
+			Minutes int    `json:"minutes"`
+			Reason  string `json:"reason"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil {
+			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if strings.EqualFold(strings.TrimSpace(req.Action), "remove") {
+			target := strings.TrimSpace(req.Key)
+			if target == "" {
+				target = strings.TrimSpace(req.Email)
+			}
+			if target == "" {
+				target = strings.TrimSpace(req.UID)
+			}
+			if err := s.RemoveClientExemption(target); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			writeJSON(w, map[string]any{"ok": true})
+			return
+		}
+		email := strings.TrimSpace(req.Email)
+		uid := strings.TrimSpace(req.UID)
+		if email == "" && uid == "" && strings.TrimSpace(req.Key) != "" {
+			email = strings.TrimSpace(req.Key)
+		}
+		if email == "" && uid == "" {
+			http.Error(w, "email or uid is required", http.StatusBadRequest)
+			return
+		}
+		mins := req.Minutes
+		if mins < 1 {
+			mins = 10
+		}
+		ex, unbannedIPs, err := s.AddClientExemption(email, uid, req.Reason, mins)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]any{
+			"ok":           true,
+			"exemption":    ex,
+			"unbanned_ips": unbannedIPs,
+		})
+
+	case http.MethodDelete:
+		target := strings.TrimSpace(r.URL.Query().Get("key"))
+		if target == "" {
+			target = strings.TrimSpace(r.URL.Query().Get("email"))
+		}
+		if target == "" {
+			target = strings.TrimSpace(r.URL.Query().Get("uid"))
+		}
+		if err := s.RemoveClientExemption(target); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+// AddClientExemption saves a temporary grace period for a client, immediately unbans any
+// currently banned IPs of that client across all panels/enforcers, and pushes updated
+// settings to all long-polling panels in <50ms.
+func (s *Server) AddClientExemption(email, uid, reason string, minutes int) (models.ClientExemption, []string, error) {
+	ex, err := s.state.AddClientExemption(email, uid, reason, minutes)
+	if err != nil {
+		return models.ClientExemption{}, nil, err
+	}
+
+	// Immediately release any currently active bans belonging to this client
+	var ipsToUnban []string
+	now := time.Now()
+	s.mu.Lock()
+	for ip, b := range s.activeBans {
+		matchEmail := email != "" && strings.EqualFold(strings.TrimSpace(b.Email), strings.TrimSpace(email))
+		matchUID := uid != "" && strings.EqualFold(strings.TrimSpace(b.UID), strings.TrimSpace(uid))
+		if matchEmail || matchUID {
+			ipsToUnban = append(ipsToUnban, ip)
+			delete(s.activeBans, ip)
+			s.recentlyUnbanned[ip] = now
+		}
+	}
+	if len(ipsToUnban) > 0 {
+		s.saveActiveBansLocked()
+	}
+	s.mu.Unlock()
+
+	if len(ipsToUnban) > 0 {
+		s.PublishCommand(models.EnforcerCommand{
+			Action:      "unban",
+			IPs:         ipsToUnban,
+			TargetGroup: "*",
+			Reason:      "client_exemption",
+		})
+	} else {
+		// Wake all long-poll waiters so every panel receives the new ClientExemptions immediately!
+		s.BroadcastSettingsUpdate()
+	}
+	log.Printf("[Hub] Granted %dm temporary IP-limit exemption for email=%q uid=%q reason=%q (unbanned=%v)",
+		minutes, email, uid, reason, ipsToUnban)
+	return ex, ipsToUnban, nil
+}
+
+// RemoveClientExemption revokes a client's temporary grace period and notifies panels immediately.
+func (s *Server) RemoveClientExemption(keyOrID string) error {
+	if err := s.state.RemoveClientExemption(keyOrID); err != nil {
+		return err
+	}
+	s.BroadcastSettingsUpdate()
+	return nil
+}
+
+// BroadcastSettingsUpdate wakes all connected long-poll clients so they immediately receive fresh DynamicSettings.
+func (s *Server) BroadcastSettingsUpdate() {
+	s.mu.Lock()
+	waiters := make([]chan struct{}, 0, len(s.waiters))
+	for ch := range s.waiters {
+		waiters = append(waiters, ch)
+		delete(s.waiters, ch)
+	}
+	s.mu.Unlock()
+	for _, ch := range waiters {
+		close(ch)
+	}
 }
 
 // RegisterHeartbeat records status of a local or remote agent and merges discovered tunnel/outbound IPs

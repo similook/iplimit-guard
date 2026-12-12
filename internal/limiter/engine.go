@@ -185,6 +185,7 @@ type EvaluateParams struct {
 	BanMinutes        int
 	SelectionStrategy string // "ban_newest" (default) or "ban_oldest"
 	Allowlist         *Allowlist
+	ExemptClients     []models.ClientExemption // Temporary per-client/config grace periods
 }
 
 // Evaluate processes one scan tick and returns any newly triggered ViolationEvents.
@@ -221,6 +222,22 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 		}
 	}
 
+	// Build fast lookup set of active temporary client exemptions (email / uid)
+	var exemptSet map[string]struct{}
+	if len(p.ExemptClients) > 0 {
+		exemptSet = make(map[string]struct{}, len(p.ExemptClients)*2)
+		for _, ex := range p.ExemptClients {
+			if ex.ExpiresAt <= now {
+				continue
+			}
+			for _, k := range []string{ex.Key, ex.Email, ex.UID} {
+				if kl := strings.ToLower(strings.TrimSpace(k)); kl != "" {
+					exemptSet[kl] = struct{}{}
+				}
+			}
+		}
+	}
+
 	var violations []models.ViolationEvent
 
 	// Deterministic order across emails
@@ -239,6 +256,16 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 		client, exists := p.Clients[email]
 		if !exists || !client.Enable {
 			continue
+		}
+
+		// Skip IP-limit enforcement while this config has an active temporary grace period (e.g. admin testing)
+		if len(exemptSet) > 0 {
+			_, emEx := exemptSet[strings.ToLower(strings.TrimSpace(client.Email))]
+			_, uidEx := exemptSet[strings.ToLower(strings.TrimSpace(client.UID))]
+			if emEx || (client.UID != "" && uidEx) {
+				delete(e.sessions, email)
+				continue
+			}
 		}
 
 		limit := client.LimitIP

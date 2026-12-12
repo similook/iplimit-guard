@@ -128,3 +128,64 @@ func TestBanNewestAndTenMinuteResetCycle(t *testing.T) {
 		t.Fatalf("expected returning abuser 91.98.1.2 to be re-banned after 10m reset, got %+v", evs)
 	}
 }
+
+func TestTemporaryClientExemptionSkipsAdminTest(t *testing.T) {
+	eng := NewEngine("v12", "v12", "kharej", 50, 75)
+	allow := NewAllowlist()
+	clients := map[string]models.ClientInfo{
+		"Ali.test": {
+			Email:   "Ali.test",
+			UID:     "uuid-ali-1234",
+			LimitIP: 1,
+			Enable:  true,
+		},
+	}
+
+	t0 := int64(2000000)
+	exemptions := []models.ClientExemption{
+		{
+			Key:       "ali.test",
+			Email:     "Ali.test",
+			UID:       "uuid-ali-1234",
+			ExpiresAt: t0 + 600,
+		},
+	}
+
+	// During 10-minute grace period, user + admin testing simultaneously must produce ZERO violations
+	evs := eng.Evaluate(EvaluateParams{
+		NowUnix: t0 + 30,
+		Observed: map[string]map[string]int64{
+			"Ali.test": {
+				"5.120.1.1": t0 + 30,
+				"91.98.1.2": t0 + 30,
+			},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+		ExemptClients:     exemptions,
+	})
+	if len(evs) != 0 {
+		t.Fatalf("expected 0 violations during active client exemption, got %+v", evs)
+	}
+
+	// After grace period expires (t0 + 605), 2 simultaneous IPs must trigger a violation again
+	evs = eng.Evaluate(EvaluateParams{
+		NowUnix: t0 + 605,
+		Observed: map[string]map[string]int64{
+			"Ali.test": {
+				"5.120.1.1": t0 + 605,
+				"91.98.1.2": t0 + 605,
+			},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+		ExemptClients:     exemptions,
+	})
+	if len(evs) != 1 || len(evs[0].BannedIPs) != 1 {
+		t.Fatalf("expected IP limit to resume after exemption expires, got %+v", evs)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 	"iplimit-guard/internal/models"
@@ -282,6 +283,14 @@ func (rs *RuntimeState) load() {
 	if loaded.RegisteredServers != nil {
 		rs.settings.RegisteredServers = loaded.RegisteredServers
 	}
+	if loaded.ClientExemptions != nil {
+		now := time.Now().Unix()
+		for _, ex := range loaded.ClientExemptions {
+			if ex.ExpiresAt > now && (strings.TrimSpace(ex.Key) != "" || strings.TrimSpace(ex.Email) != "" || strings.TrimSpace(ex.UID) != "") {
+				rs.settings.ClientExemptions = append(rs.settings.ClientExemptions, ex)
+			}
+		}
+	}
 }
 
 func (rs *RuntimeState) saveLocked() error {
@@ -317,12 +326,20 @@ func (rs *RuntimeState) Get() models.DynamicSettings {
 	if alertTitle == "" {
 		alertTitle = "محدودیت کاربر"
 	}
+	now := time.Now().Unix()
+	activeExempts := make([]models.ClientExemption, 0, len(rs.settings.ClientExemptions))
+	for _, ex := range rs.settings.ClientExemptions {
+		if ex.ExpiresAt > now {
+			activeExempts = append(activeExempts, ex)
+		}
+	}
 	cp := models.DynamicSettings{
 		BanMinutes:          rs.settings.BanMinutes,
 		ScanIntervalSec:     scanSec,
 		SelectionStrategy:   rs.settings.SelectionStrategy,
 		AlertTitle:          alertTitle,
 		ExtraWhitelist:      append([]string{}, rs.settings.ExtraWhitelist...),
+		ClientExemptions:    activeExempts,
 		PanelDefaultLimitIP: make(map[string]int, len(rs.settings.PanelDefaultLimitIP)),
 		PanelBanMinutes:     make(map[string]int, len(rs.settings.PanelBanMinutes)),
 		PanelScanInterval:   make(map[string]int, len(rs.settings.PanelScanInterval)),
@@ -361,6 +378,78 @@ func (rs *RuntimeState) SetStrategy(strategy string) error {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	rs.settings.SelectionStrategy = strategy
+	return rs.saveLocked()
+}
+
+// AddClientExemption grants a temporary IP-limit grace period for a config (by Email and/or UID).
+func (rs *RuntimeState) AddClientExemption(email, uid, reason string, minutes int) (models.ClientExemption, error) {
+	email = strings.TrimSpace(email)
+	uid = strings.TrimSpace(uid)
+	reason = strings.TrimSpace(reason)
+	if email == "" && uid == "" {
+		return models.ClientExemption{}, fmt.Errorf("email or uid is required")
+	}
+	if minutes < 1 {
+		minutes = 10
+	}
+	if minutes > 1440 {
+		minutes = 1440
+	}
+	key := strings.ToLower(email)
+	if key == "" {
+		key = strings.ToLower(uid)
+	}
+	now := time.Now().Unix()
+	ex := models.ClientExemption{
+		Key:       key,
+		Email:     email,
+		UID:       uid,
+		Reason:    reason,
+		CreatedAt: now,
+		ExpiresAt: now + int64(minutes*60),
+	}
+
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	kept := make([]models.ClientExemption, 0, len(rs.settings.ClientExemptions)+1)
+	for _, cur := range rs.settings.ClientExemptions {
+		if cur.ExpiresAt <= now {
+			continue
+		}
+		if strings.EqualFold(cur.Key, key) ||
+			(email != "" && strings.EqualFold(cur.Email, email)) ||
+			(uid != "" && strings.EqualFold(cur.UID, uid)) {
+			continue
+		}
+		kept = append(kept, cur)
+	}
+	kept = append(kept, ex)
+	rs.settings.ClientExemptions = kept
+	return ex, rs.saveLocked()
+}
+
+// RemoveClientExemption immediately revokes a client's temporary IP-limit exemption.
+func (rs *RuntimeState) RemoveClientExemption(keyOrID string) error {
+	target := strings.TrimSpace(keyOrID)
+	if target == "" {
+		return nil
+	}
+	now := time.Now().Unix()
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	kept := make([]models.ClientExemption, 0, len(rs.settings.ClientExemptions))
+	for _, cur := range rs.settings.ClientExemptions {
+		if cur.ExpiresAt <= now {
+			continue
+		}
+		if strings.EqualFold(cur.Key, target) ||
+			strings.EqualFold(cur.Email, target) ||
+			strings.EqualFold(cur.UID, target) {
+			continue
+		}
+		kept = append(kept, cur)
+	}
+	rs.settings.ClientExemptions = kept
 	return rs.saveLocked()
 }
 

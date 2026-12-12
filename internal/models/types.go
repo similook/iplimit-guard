@@ -92,6 +92,17 @@ type RegisteredServer struct {
 	CreatedAt   int64  `json:"created_at"`
 }
 
+// ClientExemption grants a temporary IP-limit grace period to a specific client/config
+// (matched by Email or UID) so admins can test a user's config without triggering a ban.
+type ClientExemption struct {
+	Key       string `json:"key"`
+	Email     string `json:"email,omitempty"`
+	UID       string `json:"uid,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	ExpiresAt int64  `json:"expires_at"`
+	CreatedAt int64  `json:"created_at"`
+}
+
 // DynamicSettings holds settings changeable live from the Telegram Bot or Web Panel.
 type DynamicSettings struct {
 	BanMinutes          int                `json:"ban_minutes"`
@@ -99,8 +110,9 @@ type DynamicSettings struct {
 	SelectionStrategy   string             `json:"selection_strategy"` // "ban_newest" (default) or "ban_oldest"
 	AlertTitle          string             `json:"alert_title"`        // Custom Telegram Bot title (default: "محدودیت کاربر")
 	ExtraWhitelist      []string           `json:"extra_whitelist"`
-	PanelDefaultLimitIP map[string]int     `json:"panel_default_limit_ip"` // Optional fallback limitIp per panel_id when client's limitIp == 0
-	PanelBanMinutes     map[string]int     `json:"panel_ban_minutes"`      // Optional per-panel ban duration override (minutes)
-	PanelScanInterval   map[string]int     `json:"panel_scan_interval"`    // Optional per-panel scan interval override (seconds)
-	RegisteredServers   []RegisteredServer `json:"registered_servers"`     // Servers defined in Web Panel
+	ClientExemptions    []ClientExemption  `json:"client_exemptions,omitempty"` // Temporary per-client/config grace periods
+	PanelDefaultLimitIP map[string]int     `json:"panel_default_limit_ip"`      // Optional fallback limitIp per panel_id when client's limitIp == 0
+	PanelBanMinutes     map[string]int     `json:"panel_ban_minutes"`           // Optional per-panel ban duration override (minutes)
+	PanelScanInterval   map[string]int     `json:"panel_scan_interval"`         // Optional per-panel scan interval override (seconds)
+	RegisteredServers   []RegisteredServer `json:"registered_servers"`          // Servers defined in Web Panel
 }

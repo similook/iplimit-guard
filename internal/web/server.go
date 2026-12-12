@@ -89,6 +89,7 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc(prefix+"/api/bans/unban", s.requireAuth(s.handleUnban))
 	mux.HandleFunc(prefix+"/api/bans/manual", s.requireAuth(s.handleManualBan))
 	mux.HandleFunc(prefix+"/api/whitelist", s.requireAuth(s.handleWhitelist))
+	mux.HandleFunc(prefix+"/api/exemptions", s.requireAuth(s.handleExemptions))
 	mux.HandleFunc(prefix+"/api/settings", s.requireAuth(s.handleSettings))
 	mux.HandleFunc(prefix+"/api/bot/test", s.requireAuth(s.handleBotTest))
 	mux.HandleFunc(prefix+"/api/reset", s.requireAuth(s.handleReset))
@@ -615,6 +616,78 @@ func (s *Server) handleReset(w http.ResponseWriter, r *http.Request) {
 		"bans_cleared":       bansCleared,
 		"violations_cleared": violationsCleared,
 	})
+}
+
+func (s *Server) handleExemptions(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		dyn := s.state.Get()
+		now := time.Now().Unix()
+		type exemptDTO struct {
+			models.ClientExemption
+			RemainingSec int64 `json:"remaining_sec"`
+		}
+		items := make([]exemptDTO, 0, len(dyn.ClientExemptions))
+		for _, ex := range dyn.ClientExemptions {
+			rem := ex.ExpiresAt - now
+			if rem < 0 {
+				rem = 0
+			}
+			items = append(items, exemptDTO{ClientExemption: ex, RemainingSec: rem})
+		}
+		writeJSON(w, map[string]any{"ok": true, "exemptions": items})
+
+	case http.MethodPost:
+		var req struct {
+			Action  string `json:"action"` // "add" or "remove"
+			Key     string `json:"key"`
+			Email   string `json:"email"`
+			UID     string `json:"uid"`
+			Minutes int    `json:"minutes"`
+			Reason  string `json:"reason"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+			writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid json"})
+			return
+		}
+		if req.Action == "remove" {
+			target := strings.TrimSpace(req.Key)
+			if target == "" {
+				target = strings.TrimSpace(req.Email)
+			}
+			if err := s.hubSrv.RemoveClientExemption(target); err != nil {
+				writeJSONStatus(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+			writeJSON(w, map[string]any{"ok": true})
+			return
+		}
+		email := strings.TrimSpace(req.Email)
+		uid := strings.TrimSpace(req.UID)
+		if email == "" && uid == "" {
+			email = strings.TrimSpace(req.Key)
+		}
+		if email == "" && uid == "" {
+			writeJSONStatus(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "email or uid is required"})
+			return
+		}
+		mins := req.Minutes
+		if mins < 1 {
+			mins = 10
+		}
+		ex, unbannedIPs, err := s.hubSrv.AddClientExemption(email, uid, req.Reason, mins)
+		if err != nil {
+			writeJSONStatus(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if len(unbannedIPs) > 0 && s.onUnban != nil {
+			s.onUnban(unbannedIPs, false)
+		}
+		writeJSON(w, map[string]any{"ok": true, "exemption": ex, "unbanned_ips": unbannedIPs})
+
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
 }
 
 func (s *Server) handleWhitelist(w http.ResponseWriter, r *http.Request) {

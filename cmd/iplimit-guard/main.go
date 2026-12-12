@@ -26,7 +26,7 @@ import (
 	"iplimit-guard/internal/web"
 )
 
-const version = "2.1.3"
+const version = "2.2.0"
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -552,6 +552,7 @@ func runDaemon(args []string) {
 					BanMinutes:        banMins,
 					SelectionStrategy: dyn.SelectionStrategy,
 					Allowlist:         allow,
+					ExemptClients:     dyn.ClientExemptions,
 				})
 
 				for _, ev := range violations {

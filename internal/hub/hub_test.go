@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -327,6 +328,53 @@ func TestBanPersistenceHeartbeatSyncAndFullReset(t *testing.T) {
 	})
 	if got := srv2.ListActiveBans(); len(got) != 0 {
 		t.Fatalf("expected stale pre-reset heartbeat NOT to re-add ban, got %+v", got)
+	}
+}
+
+func TestHubExemptEndpointUnbansAndSyncsInstantly(t *testing.T) {
+	tmpState := filepath.Join(t.TempDir(), "state.json")
+	state := config.NewRuntimeState(tmpState, 10, "ban_newest", nil)
+	srv := NewServer("127.0.0.1:0", "secret", state)
+
+	// Client currently has a banned IP
+	srv.ProcessViolation(models.ViolationEvent{
+		EventID:     "ev-ex1",
+		PanelID:     "v12",
+		PanelName:   "v12",
+		TargetGroup: "kharej",
+		Email:       "Ali.test",
+		UID:         "uid-ali-1",
+		BannedIPs:   []string{"198.51.100.44"},
+		BanMinutes:  10,
+		BanSeconds:  600,
+	}, false)
+
+	ts := httptest.NewServer(srv.authMiddleware(srv.handleExempt))
+	defer ts.Close()
+
+	// Grant 10-minute exemption via HTTP POST /api/v1/exempt (same call UserRenew makes)
+	body := `{"email":"Ali.test","uid":"uid-ali-1","minutes":10,"reason":"UserRenew Admin Test"}`
+	req, _ := http.NewRequest(http.MethodPost, ts.URL, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer secret")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200, got %d", resp.StatusCode)
+	}
+
+	// Verify active ban for Ali.test was immediately released
+	if bans := srv.ListActiveBans(); len(bans) != 0 {
+		t.Fatalf("expected active ban for exempt client to be cleared, got %+v", bans)
+	}
+
+	// Verify exemption is saved in DynamicSettings
+	dyn := state.Get()
+	if len(dyn.ClientExemptions) != 1 || dyn.ClientExemptions[0].Email != "Ali.test" {
+		t.Fatalf("expected 1 active client exemption in state, got %+v", dyn.ClientExemptions)
 	}
 }
 

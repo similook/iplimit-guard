@@ -51,6 +51,10 @@ const I18N = {
     add: "افزودن",
     wl_manual: "لیست سفید دستی:",
     wl_auto: "آی‌پی‌های تانل و سرور محافظت‌شده خودکار:",
+    exempt_title: "🛡 معافیت موقت تست کانفیگ (بدون اثر لیمیت برای مدت مشخص)",
+    exempt_add_btn: "فعال‌سازی معافیت",
+    exempt_active: "کانفیگ‌های دارای معافیت فعال:",
+    exempt_ok: "معافیت موقت برای این کانفیگ روی همه پنل‌ها فعال شد.",
     tg_settings: "تنظیمات ربات تلگرام",
     test_bot: "تست ارسال پیام",
     bot_token: "توکن ربات تلگرام (@BotFather)",
@@ -151,6 +155,10 @@ const I18N = {
     add: "Add",
     wl_manual: "Manual Whitelist:",
     wl_auto: "Auto-Protected Tunnel / Server IPs:",
+    exempt_title: "🛡 Temporary Config Exemption (Admin Test Grace Period)",
+    exempt_add_btn: "Grant Exemption",
+    exempt_active: "Currently Exempted Configs:",
+    exempt_ok: "Temporary exemption enabled across all panels.",
     tg_settings: "Telegram Bot Settings",
     test_bot: "Send Test Message",
     bot_token: "Telegram Bot Token (@BotFather)",
@@ -394,7 +402,7 @@ async function loadServers() {
 }
 
 async function loadBansAndWhitelist() {
-  const [bd, wd] = await Promise.all([api("bans"), api("whitelist")]);
+  const [bd, wd, ed] = await Promise.all([api("bans"), api("whitelist"), api("exemptions")]);
   const bans = bd.bans || [];
   const tb = $("bans-tbody");
   if (!bans.length) {
@@ -428,6 +436,16 @@ async function loadBansAndWhitelist() {
   $("wl-auto-list").innerHTML = auto.length
     ? auto.map((ip) => `<span class="chip"><code>${esc(ip)}</code></span>`).join("")
     : `<span class="pill pill-muted">—</span>`;
+
+  const exList = (ed && ed.exemptions) || [];
+  $("exempt-list").innerHTML = exList.length
+    ? exList
+        .map((ex) => {
+          const label = ex.email || ex.uid || ex.key;
+          return `<span class="chip"><code>${esc(label)}</code> <span style="opacity:.75;font-size:11px">⏳ ${fmtCountdown(ex.remaining_sec || 0)}</span><button type="button" onclick="removeExempt('${esc(ex.key)}')">×</button></span>`;
+        })
+        .join("")
+    : `<span class="pill pill-muted">—</span>`;
 }
 
 async function loadSettings() {
@@ -460,6 +478,12 @@ window.unbanIP = async (ip) => {
 
 window.removeWL = async (ip) => {
   await api("whitelist", { method: "POST", body: JSON.stringify({ action: "remove", ip }) });
+  toast(t("saved_ok"));
+  loadBansAndWhitelist();
+};
+
+window.removeExempt = async (key) => {
+  await api("exemptions", { method: "POST", body: JSON.stringify({ action: "remove", key }) });
   toast(t("saved_ok"));
   loadBansAndWhitelist();
 };
@@ -585,6 +609,27 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.querySelectorAll(".preset-ban").forEach((btn) => {
     btn.onclick = () => { $("set-ban-mins").value = btn.dataset.val; };
   });
+  document.querySelectorAll(".preset-exempt").forEach((btn) => {
+    btn.onclick = () => { $("exempt-mins-input").value = btn.dataset.val; };
+  });
+
+  $("exempt-add-form").onsubmit = async (e) => {
+    e.preventDefault();
+    const key = $("exempt-key-input").value.trim();
+    const mins = parseInt($("exempt-mins-input").value, 10) || 10;
+    if (!key) return;
+    try {
+      await api("exemptions", {
+        method: "POST",
+        body: JSON.stringify({ action: "add", key, email: key, uid: key, minutes: mins, reason: "Web Panel" }),
+      });
+      $("exempt-key-input").value = "";
+      toast(t("exempt_ok"));
+      loadBansAndWhitelist();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
 
   $("manual-ban-form").onsubmit = async (e) => {
     e.preventDefault();
