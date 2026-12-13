@@ -26,7 +26,7 @@ import (
 	"iplimit-guard/internal/web"
 )
 
-const version = "2.2.1"
+const version = "2.2.2"
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -576,6 +576,9 @@ func runDaemon(args []string) {
 							}
 						}(ev, localApplied)
 					}
+				}
+				if engine.HasPendingVerifications() && nextInterval > 15 {
+					return 15
 				}
 				return nextInterval
 			}

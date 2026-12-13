@@ -140,10 +140,15 @@ func discoverLocalInterfaceIPs() []string {
 	return out
 }
 
-// Engine tracks live per-client IP slots, selects excess IPs according to policy
-// ("ban_newest" keeps the first N connected users and bans newcomers; "ban_oldest" keeps newest),
-// enforces timed bans (e.g. 10 minutes), and automatically resets after expiry so returning abusers
-// are re-tested and re-banned cleanly.
+type verifyState struct {
+	StartedAt int64
+	SnapLast  map[string]int64
+}
+
+// Engine tracks live per-client IP slots, verifies true concurrent activity across a short
+// confirmation window (eliminating false bans when a single user switches WiFi <-> 4G/5G),
+// selects excess IPs according to policy ("ban_newest" keeps original user; "ban_oldest" keeps newest),
+// enforces timed bans (e.g. 10 minutes), and automatically resets after expiry.
 type Engine struct {
 	mu              sync.Mutex
 	panelID         string
@@ -156,14 +161,20 @@ type Engine struct {
 	sessions map[string]map[string]*ipSession
 	// ip -> active ban window
 	activeBans map[string]banEntry
+	// email -> pending concurrency verification snapshot (anti WiFi<->4G false-positive guard)
+	pendingVerify map[string]*verifyState
 }
 
 func NewEngine(panelID, panelName, targetGroup string, activeWindowSec, slotHoldSec int) *Engine {
-	if activeWindowSec < 15 {
-		activeWindowSec = 50
+	// Keep live freshness tight (30s) so disconnected IPs (e.g. WiFi->4G switch) never linger for minutes.
+	if activeWindowSec <= 0 || activeWindowSec > 45 {
+		activeWindowSec = 30
 	}
-	if slotHoldSec < activeWindowSec {
-		slotHoldSec = activeWindowSec + 25
+	if activeWindowSec < 15 {
+		activeWindowSec = 15
+	}
+	if slotHoldSec < activeWindowSec+10 || slotHoldSec > 60 {
+		slotHoldSec = activeWindowSec + 15
 	}
 	return &Engine{
 		panelID:         panelID,
@@ -173,6 +184,7 @@ func NewEngine(panelID, panelName, targetGroup string, activeWindowSec, slotHold
 		slotHoldSec:     int64(slotHoldSec),
 		sessions:        make(map[string]map[string]*ipSession),
 		activeBans:      make(map[string]banEntry),
+		pendingVerify:   make(map[string]*verifyState),
 	}
 }
 
@@ -219,6 +231,12 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 		}
 		if len(ipMap) == 0 {
 			delete(e.sessions, email)
+		}
+	}
+	// Prune stale pending verifications (e.g. user went completely offline)
+	for email, pv := range e.pendingVerify {
+		if now-pv.StartedAt > 90 || len(p.Observed[email]) == 0 {
+			delete(e.pendingVerify, email)
 		}
 	}
 
@@ -331,8 +349,62 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 		}
 
 		if len(candidates) <= limit {
+			delete(e.pendingVerify, email)
 			continue
 		}
+
+		// Two-step concurrency verification (Anti WiFi <-> 4G false-positive guard):
+		// A single user switching WiFi -> 4G leaves their old IP frozen in Xray's OnlineMap for ~20-60s.
+		// Before banning, snapshot each IP's LastSeen and wait >=10s (re-checked in 15s) to prove that
+		// MORE THAN `limit` IPs are actively pushing new traffic at the exact same time!
+		pv, hasPV := e.pendingVerify[email]
+		if !hasPV || now-pv.StartedAt > 90 {
+			snap := make(map[string]int64, len(candidates))
+			for _, c := range candidates {
+				snap[c.IP] = c.LastSeen
+			}
+			e.pendingVerify[email] = &verifyState{
+				StartedAt: now,
+				SnapLast:  snap,
+			}
+			continue
+		}
+		if now-pv.StartedAt < 10 {
+			continue
+		}
+
+		// Check which candidates actively advanced their Xray LastSeen timestamp since snapshot
+		provenLive := make([]*ipSession, 0, len(candidates))
+		staleIPs := make([]string, 0)
+		for _, c := range candidates {
+			prevTS, existed := pv.SnapLast[c.IP]
+			if existed {
+				if c.LastSeen > prevTS {
+					provenLive = append(provenLive, c)
+				} else if now-c.LastSeen >= 20 || now-pv.StartedAt >= 25 {
+					staleIPs = append(staleIPs, c.IP)
+				}
+			} else if now-c.LastSeen <= 15 {
+				// Brand-new live IP appeared during verification window
+				provenLive = append(provenLive, c)
+			}
+		}
+
+		// Evict clearly dead/frozen IPs (e.g. old WiFi IP after switching to mobile data)
+		for _, sip := range staleIPs {
+			delete(userSessions, sip)
+		}
+
+		if len(provenLive) <= limit {
+			if len(userSessions) <= limit || now-pv.StartedAt >= 25 {
+				delete(e.pendingVerify, email)
+			}
+			continue
+		}
+
+		// Confirmed: > limit IPs are genuinely active simultaneously!
+		delete(e.pendingVerify, email)
+		candidates = provenLive
 
 		// Sort ascending by FirstSeen (oldest connection first, newest connection last)
 		sort.Slice(candidates, func(i, j int) bool {
@@ -419,6 +491,14 @@ func (e *Engine) ClearAllBans() {
 	defer e.mu.Unlock()
 	e.activeBans = make(map[string]banEntry)
 	e.sessions = make(map[string]map[string]*ipSession)
+	e.pendingVerify = make(map[string]*verifyState)
+}
+
+// HasPendingVerifications reports whether any client is awaiting fast 15s concurrency confirmation.
+func (e *Engine) HasPendingVerifications() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.pendingVerify) > 0
 }
 
 // ActiveBans returns all currently non-expired bans tracked by this Panel engine.
@@ -446,17 +526,13 @@ func (e *Engine) ActiveBans() []models.ActiveBan {
 	return out
 }
 
-// SyncScanInterval adjusts activeWindowSec and slotHoldSec dynamically when ScanInterval changes live.
-func (e *Engine) SyncScanInterval(scanIntervalSec int) {
+// SyncScanInterval keeps live IP freshness tightly decoupled from ScanIntervalSec so that
+// choosing a longer scan interval (e.g. 2m or 5m) never causes disconnected IPs to linger for minutes.
+func (e *Engine) SyncScanInterval(_ int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	aw := int64(scanIntervalSec) + 15
-	if aw < 50 {
-		aw = 50
-	}
-	sh := aw + 25
-	e.activeWindowSec = aw
-	e.slotHoldSec = sh
+	e.activeWindowSec = 30
+	e.slotHoldSec = 45
 }
 
 func (e *Engine) ActiveBanCount() int {

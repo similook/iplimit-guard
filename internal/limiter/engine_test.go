@@ -43,6 +43,7 @@ func TestBanNewestAndTenMinuteResetCycle(t *testing.T) {
 	}
 
 	// Step 2: 5 seconds later, 3 unauthorized extra IPs connect simultaneously!
+	// First sighting records pending verification (anti WiFi<->4G false-positive guard).
 	t1 := t0 + 5
 	evs = eng.Evaluate(EvaluateParams{
 		NowUnix: t1,
@@ -59,8 +60,29 @@ func TestBanNewestAndTenMinuteResetCycle(t *testing.T) {
 		SelectionStrategy: "ban_newest",
 		Allowlist:         allow,
 	})
+	if len(evs) != 0 || !eng.HasPendingVerifications() {
+		t.Fatalf("expected 0 violations on initial suspect tick with pending verification, got evs=%+v pending=%v", evs, eng.HasPendingVerifications())
+	}
+
+	// 15 seconds later: ALL 4 IPs actively advance their LastSeen -> 100% confirmed simultaneous abuse!
+	t1Confirm := t1 + 15
+	evs = eng.Evaluate(EvaluateParams{
+		NowUnix: t1Confirm,
+		Observed: map[string]map[string]int64{
+			"Meti mmdzade": {
+				"5.120.1.1": t1Confirm,
+				"91.98.1.2": t1Confirm,
+				"2.180.1.3": t1Confirm,
+				"37.98.1.4": t1Confirm,
+			},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
 	if len(evs) != 1 {
-		t.Fatalf("expected 1 consolidated violation event, got %d", len(evs))
+		t.Fatalf("expected 1 consolidated violation event after 15s confirmation, got %d", len(evs))
 	}
 	ev := evs[0]
 	if ev.LimitIP != 1 || ev.TotalLiveIPs != 4 || len(ev.BannedIPs) != 3 {
@@ -77,13 +99,13 @@ func TestBanNewestAndTenMinuteResetCycle(t *testing.T) {
 	}
 
 	// Step 3: During the 10-minute ban window (e.g. T+20s), leftover Xray OnlineMap sightings do NOT spam duplicate alerts
-	t2 := t1 + 20
+	t2 := t1Confirm + 20
 	evs = eng.Evaluate(EvaluateParams{
 		NowUnix: t2,
 		Observed: map[string]map[string]int64{
 			"Meti mmdzade": {
 				"5.120.1.1": t2,
-				"91.98.1.2": t1,
+				"91.98.1.2": t1Confirm,
 			},
 		},
 		Clients:           clients,
@@ -96,13 +118,13 @@ func TestBanNewestAndTenMinuteResetCycle(t *testing.T) {
 	}
 
 	// Step 4: After 10 minutes (601s later), ban automatically resets!
-	// Original user 5.120.1.1 is still online, and 91.98.1.2 tests its luck again -> immediately re-banned for 10m!
-	t3 := t1 + 601
+	// Original user 5.120.1.1 is still online, and 91.98.1.2 tests its luck again -> confirmed & re-banned for 10m!
+	t3 := t1Confirm + 601
 	evs = eng.Evaluate(EvaluateParams{
 		NowUnix: t3,
 		Observed: map[string]map[string]int64{
 			"Meti mmdzade": {
-				"5.120.1.1": t3 - 10, // Kept alive
+				"5.120.1.1": t3 - 5, // Kept alive
 			},
 		},
 		Clients:           clients,
@@ -110,13 +132,26 @@ func TestBanNewestAndTenMinuteResetCycle(t *testing.T) {
 		SelectionStrategy: "ban_newest",
 		Allowlist:         allow,
 	})
-	// Refresh 5.120.1.1 first, then at t3+2 91.98.1.2 reconnects
-	evs = eng.Evaluate(EvaluateParams{
+	// Refresh 5.120.1.1 first, then at t3+2 91.98.1.2 reconnects, and 15s later both are still actively sending traffic
+	_ = eng.Evaluate(EvaluateParams{
 		NowUnix: t3 + 2,
 		Observed: map[string]map[string]int64{
 			"Meti mmdzade": {
 				"5.120.1.1": t3 + 2,
 				"91.98.1.2": t3 + 2,
+			},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	evs = eng.Evaluate(EvaluateParams{
+		NowUnix: t3 + 17,
+		Observed: map[string]map[string]int64{
+			"Meti mmdzade": {
+				"5.120.1.1": t3 + 17,
+				"91.98.1.2": t3 + 17,
 			},
 		},
 		Clients:           clients,
@@ -170,8 +205,8 @@ func TestTemporaryClientExemptionSkipsAdminTest(t *testing.T) {
 		t.Fatalf("expected 0 violations during active client exemption, got %+v", evs)
 	}
 
-	// After grace period expires (t0 + 605), 2 simultaneous IPs must trigger a violation again
-	evs = eng.Evaluate(EvaluateParams{
+	// After grace period expires (t0 + 605), 2 simultaneous live IPs must confirm and trigger a violation again
+	_ = eng.Evaluate(EvaluateParams{
 		NowUnix: t0 + 605,
 		Observed: map[string]map[string]int64{
 			"Ali.test": {
@@ -185,7 +220,128 @@ func TestTemporaryClientExemptionSkipsAdminTest(t *testing.T) {
 		Allowlist:         allow,
 		ExemptClients:     exemptions,
 	})
+	evs = eng.Evaluate(EvaluateParams{
+		NowUnix: t0 + 620,
+		Observed: map[string]map[string]int64{
+			"Ali.test": {
+				"5.120.1.1": t0 + 620,
+				"91.98.1.2": t0 + 620,
+			},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+		ExemptClients:     exemptions,
+	})
 	if len(evs) != 1 || len(evs[0].BannedIPs) != 1 {
 		t.Fatalf("expected IP limit to resume after exemption expires, got %+v", evs)
+	}
+}
+
+func TestWiFiTo4GSwitchNeverFalseBans(t *testing.T) {
+	for _, strategy := range []string{"ban_newest", "ban_oldest"} {
+		t.Run(strategy, func(t *testing.T) {
+			eng := NewEngine("v12", "v12", "kharej", 30, 45)
+			eng.SyncScanInterval(300) // Even with a 5-minute scan interval!
+			allow := NewAllowlist()
+			clients := map[string]models.ClientInfo{
+				"MobileUser": {Email: "MobileUser", UID: "u-mob", LimitIP: 1, Enable: true},
+			}
+
+			t0 := int64(3000000)
+			// User is on WiFi (5.120.1.1) at t0, then switches to 4G (91.98.1.2) at t0+8.
+			// WiFi IP stops sending packets (lastSeen frozen at t0), while 4G IP sends live traffic.
+			evs1 := eng.Evaluate(EvaluateParams{
+				NowUnix: t0 + 10,
+				Observed: map[string]map[string]int64{
+					"MobileUser": {
+						"5.120.1.1": t0,      // Frozen dead WiFi IP still in Xray OnlineMap
+						"91.98.1.2": t0 + 10, // New live 4G IP
+					},
+				},
+				Clients:           clients,
+				BanMinutes:        10,
+				SelectionStrategy: strategy,
+				Allowlist:         allow,
+			})
+			if len(evs1) != 0 {
+				t.Fatalf("[%s] expected 0 violations on initial WiFi->4G switch, got %+v", strategy, evs1)
+			}
+
+			// 15 seconds later (t0+25): WiFi IP is STILL frozen at t0; 4G IP advanced to t0+25!
+			evs2 := eng.Evaluate(EvaluateParams{
+				NowUnix: t0 + 25,
+				Observed: map[string]map[string]int64{
+					"MobileUser": {
+						"5.120.1.1": t0,      // Still frozen!
+						"91.98.1.2": t0 + 25, // Actively advancing!
+					},
+				},
+				Clients:           clients,
+				BanMinutes:        10,
+				SelectionStrategy: strategy,
+				Allowlist:         allow,
+			})
+			if len(evs2) != 0 {
+				t.Fatalf("[%s] expected 0 false bans when old WiFi IP is dead and only 4G is live, got %+v", strategy, evs2)
+			}
+			if eng.ActiveBanCount() != 0 {
+				t.Fatalf("[%s] expected 0 active bans after WiFi->4G switch, got %d", strategy, eng.ActiveBanCount())
+			}
+		})
+	}
+}
+
+func TestTwoConcurrentUsersConfirmedBanOldest(t *testing.T) {
+	eng := NewEngine("v12", "v12", "kharej", 30, 45)
+	allow := NewAllowlist()
+	clients := map[string]models.ClientInfo{
+		"SharedUser": {Email: "SharedUser", UID: "u-sh", LimitIP: 1, Enable: true},
+	}
+
+	t0 := int64(4000000)
+	// User 1 connects first
+	_ = eng.Evaluate(EvaluateParams{
+		NowUnix: t0,
+		Observed: map[string]map[string]int64{
+			"SharedUser": {"5.120.1.1": t0},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_oldest",
+		Allowlist:         allow,
+	})
+	// User 2 joins at t0+10 -> starts verification
+	evs1 := eng.Evaluate(EvaluateParams{
+		NowUnix: t0 + 10,
+		Observed: map[string]map[string]int64{
+			"SharedUser": {"5.120.1.1": t0 + 10, "91.98.1.2": t0 + 10},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_oldest",
+		Allowlist:         allow,
+	})
+	if len(evs1) != 0 {
+		t.Fatalf("expected verification tick first, got %+v", evs1)
+	}
+	// 15 seconds later: BOTH users are still actively sending traffic -> confirmed!
+	// Under ban_oldest, newest IP (91.98.1.2) stays connected and oldest IP (5.120.1.1) is banned!
+	evs2 := eng.Evaluate(EvaluateParams{
+		NowUnix: t0 + 25,
+		Observed: map[string]map[string]int64{
+			"SharedUser": {"5.120.1.1": t0 + 25, "91.98.1.2": t0 + 25},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_oldest",
+		Allowlist:         allow,
+	})
+	if len(evs2) != 1 || len(evs2[0].BannedIPs) != 1 || evs2[0].BannedIPs[0] != "5.120.1.1" {
+		t.Fatalf("expected ban_oldest to ban 5.120.1.1 and keep 91.98.1.2, got %+v", evs2)
+	}
+	if len(evs2[0].AllowedIPs) != 1 || evs2[0].AllowedIPs[0] != "91.98.1.2" {
+		t.Fatalf("expected 91.98.1.2 to stay allowed, got %+v", evs2[0].AllowedIPs)
 	}
 }
