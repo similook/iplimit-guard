@@ -437,6 +437,7 @@ EOF
     fi
 
     chmod 600 "$CFG_FILE"
+    prompt_sanaei_iplimit_ui_unlock
     setup_systemd
     echo ""
     "$BIN_DST" check -config "$CFG_FILE" || true
@@ -554,6 +555,10 @@ EOF
         fi
     fi
 
+    if [[ "$ROLE_PANEL" == "true" ]]; then
+        prompt_sanaei_iplimit_ui_unlock
+    fi
+
     setup_systemd
     echo ""
     "$BIN_DST" check -config "$CFG_FILE" || true
@@ -629,6 +634,7 @@ panel:
 state_file: "/etc/iplimit-guard/state.json"
 EOF
     chmod 600 "$CFG_FILE"
+    prompt_sanaei_iplimit_ui_unlock
 
     setup_systemd
     echo ""
@@ -693,6 +699,7 @@ ${PROT_BLOCK}
 state_file: "/etc/iplimit-guard/state.json"
 EOF
     chmod 600 "$CFG_FILE"
+    prompt_sanaei_iplimit_ui_unlock
 
     setup_systemd
     echo ""
@@ -866,6 +873,105 @@ edit_settings() {
     menu_main
 }
 
+# ======================== 3x-ui IP LIMIT UI UNLOCK (ZERO CPU/RAM/DISK MODE) ========================
+setup_sanaei_iplimit_ui_unlock() {
+    if [[ ! -f "/etc/x-ui/x-ui.db" ]]; then
+        echo -e "${YELLOW}[WARN] /etc/x-ui/x-ui.db not found — skipping 3x-ui IP Limit UI unlock.${NC}"
+        return 0
+    fi
+
+    echo ""
+    echo -e "${CYAN}[*] Unlocking 3x-ui IP Limit UI (Zero-CPU / Zero-Disk mode)...${NC}"
+
+    # 1. Install fail2ban if missing (3x-ui checks fail2ban presence to enable the Limit IP field in its Web UI)
+    if ! command -v fail2ban-client &>/dev/null; then
+        echo -e "${CYAN}[*] Installing fail2ban package...${NC}"
+        if command -v apt-get &>/dev/null; then
+            apt-get update -qq || true
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fail2ban || true
+        elif command -v dnf &>/dev/null; then
+            dnf install -y -q fail2ban || true
+        elif command -v yum &>/dev/null; then
+            yum install -y -q fail2ban || true
+        fi
+    fi
+
+    # 2. Ensure 3x-ui's fail2ban jail is DISABLED so fail2ban uses 0% CPU and NEVER conflicts with IPLimit-Guard/tunnels
+    mkdir -p /etc/fail2ban/jail.d /var/log/x-ui
+    touch /var/log/x-ui/3xipl.log /var/log/x-ui/3xipl-banned.log 2>/dev/null || true
+    if [[ -f "/etc/fail2ban/jail.d/3x-ipl.conf" ]]; then
+        sed -i 's/^enabled[[:space:]]*=[[:space:]]*true/enabled = false/g' /etc/fail2ban/jail.d/3x-ipl.conf 2>/dev/null || true
+    else
+        cat > /etc/fail2ban/jail.d/3x-ipl.conf <<'F2BEOF'
+[3x-ipl]
+enabled = false
+backend = auto
+filter = 3x-ipl
+logpath = /var/log/x-ui/3xipl.log
+F2BEOF
+    fi
+    systemctl enable --now fail2ban >/dev/null 2>&1 || true
+    systemctl restart fail2ban >/dev/null 2>&1 || true
+
+    # 3. Point 3x-ui access.log to /dev/null (0 bytes written to disk, zero SSD wear!)
+    mkdir -p /usr/local/x-ui
+    rm -f /usr/local/x-ui/access.log
+    ln -sf /dev/null /usr/local/x-ui/access.log
+
+    # 4. Safely unlock access log + ipLimitEnable inside x-ui.db (with backup first)
+    if command -v python3 &>/dev/null; then
+        cp -a /etc/x-ui/x-ui.db "/etc/x-ui/x-ui.db.bak.$(date +%Y%m%d_%H%M%S)" 2>/dev/null || true
+        python3 - <<'PYEOF' || true
+import json, sqlite3
+
+db_path = "/etc/x-ui/x-ui.db"
+conn = sqlite3.connect(db_path, timeout=10)
+cur = conn.cursor()
+
+# Ensure access log is not "none" so 3x-ui shows the Limit IP input field (writes go to /dev/null)
+row = cur.execute("SELECT value FROM settings WHERE key='xrayTemplateConfig' LIMIT 1").fetchone()
+if row and row[0]:
+    try:
+        tpl = json.loads(row[0])
+        log_cfg = tpl.setdefault("log", {})
+        if not log_cfg.get("access") or str(log_cfg.get("access")).strip().lower() == "none":
+            log_cfg["access"] = "./access.log"
+            cur.execute("UPDATE settings SET value=? WHERE key='xrayTemplateConfig'", (json.dumps(tpl, indent=2),))
+    except Exception:
+        pass
+
+# Enable ipLimitEnable flag in 3x-ui v3.x settings if present or supported
+row_ip = cur.execute("SELECT value FROM settings WHERE key='ipLimitEnable' LIMIT 1").fetchone()
+if row_ip is not None:
+    cur.execute("UPDATE settings SET value='true' WHERE key='ipLimitEnable'")
+else:
+    cur.execute("INSERT INTO settings (key, value) VALUES ('ipLimitEnable', 'true')")
+
+conn.commit()
+conn.close()
+PYEOF
+    fi
+
+    if [[ -x "$BIN_DST" ]]; then
+        "$BIN_DST" enable-online-stats -db /etc/x-ui/x-ui.db >/dev/null 2>&1 || true
+    fi
+
+    systemctl restart x-ui >/dev/null 2>&1 || true
+    echo -e "${GREEN}[OK] 3x-ui IP Limit UI unlocked! (fail2ban jail disabled + access.log -> /dev/null = zero CPU/disk impact)${NC}"
+}
+
+prompt_sanaei_iplimit_ui_unlock() {
+    if [[ ! -f "/etc/x-ui/x-ui.db" ]]; then
+        return 0
+    fi
+    echo ""
+    read -erp "Unlock 3x-ui IP Limit UI (installs fail2ban in zero-CPU/zero-disk mode)? [Y/n]: " ans
+    ans="${ans:-Y}"
+    if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
+        setup_sanaei_iplimit_ui_unlock
+    fi
+}
+
 confirm_uninstall() {
     echo ""
     read -erp "Are you sure you want to completely uninstall IPLimit-Guard? [y/N]: " ans
@@ -886,16 +992,18 @@ menu_main() {
     echo -e "  ${CYAN}2.${NC} Edit Settings"
     echo -e "  ${CYAN}3.${NC} Update"
     echo -e "  ${CYAN}4.${NC} Uninstall"
-    echo -e "  ${CYAN}5.${NC} Exit"
+    echo -e "  ${CYAN}5.${NC} Unlock 3x-ui IP Limit UI (Zero CPU/Disk)"
+    echo -e "  ${CYAN}6.${NC} Exit"
     echo -e "${GREEN}==========================================${NC}"
-    read -erp "Choose [1-5]: " main_choice
+    read -erp "Choose [1-6]: " main_choice
 
     case "$main_choice" in
         1) menu_install ;;
         2) edit_settings ;;
         3) update_script_and_binary ;;
         4) confirm_uninstall ;;
-        5) exit 0 ;;
+        5) setup_sanaei_iplimit_ui_unlock; read -erp "Press Enter to return to Main Menu..." _; menu_main ;;
+        6) exit 0 ;;
         *) echo -e "${RED}Invalid option.${NC}"; menu_main ;;
     esac
 }
