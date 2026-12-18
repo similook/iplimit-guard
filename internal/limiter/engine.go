@@ -166,9 +166,10 @@ type Engine struct {
 }
 
 func NewEngine(panelID, panelName, targetGroup string, activeWindowSec, slotHoldSec int) *Engine {
-	// Keep live freshness tight (30s) so disconnected IPs (e.g. WiFi->4G switch) never linger for minutes.
+	// Keep live freshness tight (45s) so disconnected IPs (e.g. WiFi->4G switch) never linger for minutes,
+	// while still accommodating 3x-ui v3.x remote node_client_ips sync intervals (~5-30s).
 	if activeWindowSec <= 0 || activeWindowSec > 45 {
-		activeWindowSec = 30
+		activeWindowSec = 45
 	}
 	if activeWindowSec < 15 {
 		activeWindowSec = 15
@@ -381,10 +382,10 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 			if existed {
 				if c.LastSeen > prevTS {
 					provenLive = append(provenLive, c)
-				} else if now-c.LastSeen >= 20 || now-pv.StartedAt >= 25 {
+				} else if now-c.LastSeen >= 25 || now-pv.StartedAt >= 35 {
 					staleIPs = append(staleIPs, c.IP)
 				}
-			} else if now-c.LastSeen <= 15 {
+			} else if now-c.LastSeen <= 20 {
 				// Brand-new live IP appeared during verification window
 				provenLive = append(provenLive, c)
 			}
@@ -396,7 +397,7 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 		}
 
 		if len(provenLive) <= limit {
-			if len(userSessions) <= limit || now-pv.StartedAt >= 25 {
+			if len(userSessions) <= limit || now-pv.StartedAt >= 35 {
 				delete(e.pendingVerify, email)
 			}
 			continue
@@ -531,8 +532,8 @@ func (e *Engine) ActiveBans() []models.ActiveBan {
 func (e *Engine) SyncScanInterval(_ int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.activeWindowSec = 30
-	e.slotHoldSec = 45
+	e.activeWindowSec = 45
+	e.slotHoldSec = 55
 }
 
 func (e *Engine) ActiveBanCount() int {

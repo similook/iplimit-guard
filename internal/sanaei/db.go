@@ -218,6 +218,150 @@ func (r *DBReader) LoadSnapshot() (clients map[string]models.ClientInfo, apiAddr
 	return clients, apiAddr, protectedIPs, panelHint, nil
 }
 
+// ReadNodeClientIPs reads live remote-node client IPs synced by 3x-ui v3.x+ into `node_client_ips`
+// (e.g. when an Iran Master Panel manages a remote 3x-ui Node whose users arrive through a tunnel).
+// Returns map[email]map[ip]lastSeenUnix. Safe & no-op on 3x-ui v2.x or panels without nodes.
+func (r *DBReader) ReadNodeClientIPs() map[string]map[string]int64 {
+	db, err := r.openRO()
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+
+	if !tableExists(db, "node_client_ips") {
+		return nil
+	}
+
+	// Discover exact column names across 3x-ui v3.10 / v3.11 / v3.12+ schemas
+	emailCol := ""
+	ipsCol := ""
+	pRows, pErr := db.Query(`PRAGMA table_info(node_client_ips)`)
+	if pErr != nil {
+		return nil
+	}
+	for pRows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if pRows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil {
+			nl := strings.ToLower(strings.TrimSpace(name))
+			switch nl {
+			case "client_email", "email":
+				if emailCol == "" || nl == "client_email" {
+					emailCol = name
+				}
+			case "ips":
+				ipsCol = name
+			}
+		}
+	}
+	pRows.Close()
+	if emailCol == "" || ipsCol == "" {
+		return nil
+	}
+
+	rows, qErr := db.Query(fmt.Sprintf(`SELECT %s, %s FROM node_client_ips`, emailCol, ipsCol))
+	if qErr != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	now := time.Now().Unix()
+	out := make(map[string]map[string]int64)
+	for rows.Next() {
+		var em, rawIPs sql.NullString
+		if rows.Scan(&em, &rawIPs) != nil || !em.Valid || !rawIPs.Valid {
+			continue
+		}
+		email := strings.TrimSpace(em.String)
+		body := strings.TrimSpace(rawIPs.String)
+		if email == "" || body == "" || body == "[]" || body == "{}" {
+			continue
+		}
+		parsed := parseNodeClientIPsJSON(body, now)
+		if len(parsed) == 0 {
+			continue
+		}
+		dst := out[email]
+		if dst == nil {
+			dst = make(map[string]int64, len(parsed))
+			out[email] = dst
+		}
+		for ip, ts := range parsed {
+			if prev, ok := dst[ip]; !ok || ts > prev {
+				dst[ip] = ts
+			}
+		}
+	}
+	return out
+}
+
+func parseNodeClientIPsJSON(raw string, now int64) map[string]int64 {
+	res := make(map[string]int64)
+	normTS := func(ts int64) int64 {
+		if ts <= 0 {
+			return now
+		}
+		if ts > 1_000_000_000_000 { // milliseconds -> seconds
+			return ts / 1000
+		}
+		return ts
+	}
+	add := func(rawIP string, ts int64) {
+		s := strings.Trim(strings.TrimSpace(rawIP), "[]")
+		if s == "" || s == "127.0.0.1" || s == "::1" {
+			return
+		}
+		if p := net.ParseIP(s); p != nil {
+			canon := p.String()
+			t := normTS(ts)
+			if prev, ok := res[canon]; !ok || t > prev {
+				res[canon] = t
+			}
+		}
+	}
+
+	// Format 1 (3x-ui v3.10–v3.12+): [{"ip":"86.55.30.54","timestamp":1797594237}]
+	var entries []struct {
+		IP        string `json:"ip"`
+		Timestamp int64  `json:"timestamp"`
+		LastSeen  int64  `json:"last_seen"`
+	}
+	if err := json.Unmarshal([]byte(raw), &entries); err == nil && len(entries) > 0 {
+		for _, e := range entries {
+			ts := e.Timestamp
+			if ts <= 0 {
+				ts = e.LastSeen
+			}
+			add(e.IP, ts)
+		}
+		if len(res) > 0 {
+			return res
+		}
+	}
+
+	// Format 2: ["86.55.30.54", ...]
+	var strList []string
+	if err := json.Unmarshal([]byte(raw), &strList); err == nil && len(strList) > 0 {
+		for _, ip := range strList {
+			add(ip, now)
+		}
+		return res
+	}
+
+	// Format 3: {"86.55.30.54": 1797594237}
+	var ipMap map[string]int64
+	if err := json.Unmarshal([]byte(raw), &ipMap); err == nil && len(ipMap) > 0 {
+		for ip, ts := range ipMap {
+			add(ip, ts)
+		}
+		return res
+	}
+
+	return res
+}
+
 func tableExists(db *sql.DB, name string) bool {
 	var found string
 	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&found)

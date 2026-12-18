@@ -378,3 +378,28 @@ func TestHubExemptEndpointUnbansAndSyncsInstantly(t *testing.T) {
 	}
 }
 
+func TestHybridPanelEnforcerBroadcastsToPeerIranNodes(t *testing.T) {
+	tmpState := filepath.Join(t.TempDir(), "state.json")
+	state := config.NewRuntimeState(tmpState, 10, "ban_newest", nil)
+	srv := NewServer("127.0.0.1:0", "secret", state)
+
+	prevSeq := srv.CurrentSeq()
+	// Hybrid Iran Master Panel (Panel+Enforcer) enforces locally (alreadyEnforcedLocally=true),
+	// AND must STILL broadcast the ban to peer Iran Tunnel Nodes in the same TargetGroup ("v34-master")!
+	srv.ProcessViolation(models.ViolationEvent{
+		EventID:     "ev-hybrid",
+		PanelID:     "v34-master",
+		PanelName:   "V34 Master",
+		TargetGroup: "v34-master",
+		Email:       "Maryampoiu",
+		BannedIPs:   []string{"86.55.30.54"},
+		BanMinutes:  10,
+		BanSeconds:  600,
+	}, true)
+
+	cmds, _ := srv.collectCommandsSince("v34-master", prevSeq)
+	if len(cmds) != 1 || cmds[0].Action != "ban" || cmds[0].SourceAgentID != "v34-master" {
+		t.Fatalf("expected ban broadcast with SourceAgentID=v34-master for peer nodes, got %+v", cmds)
+	}
+}
+

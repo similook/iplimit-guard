@@ -526,17 +526,21 @@ func (s *Server) ProcessViolation(ev models.ViolationEvent, alreadyEnforcedLocal
 	cb := s.onViolation
 	s.mu.Unlock()
 
-	// Dispatch ban command to remote Enforcers in ev.TargetGroup (e.g. Iran tunnel servers v1, v2)
-	// Even if alreadyEnforcedLocally on a standalone Iran panel, publishing only when needed avoids duplicate local call.
-	if !alreadyEnforcedLocally {
-		s.PublishCommand(models.EnforcerCommand{
-			Action:      "ban",
-			IPs:         ev.BannedIPs,
-			DurationSec: durSec,
-			Reason:      ev.PanelName + ":" + ev.Email,
-			TargetGroup: ev.TargetGroup,
-		})
+	// Always dispatch ban command to matching Enforcers in ev.TargetGroup (e.g. Iran tunnel nodes sharing
+	// the group with a hybrid Iran Master Panel+Enforcer). When alreadyEnforcedLocally is true, SourceAgentID
+	// lets the originating Panel+Enforcer skip duplicate local enforcement while peer Enforcers apply it immediately!
+	srcAgent := ""
+	if alreadyEnforcedLocally {
+		srcAgent = ev.PanelID
 	}
+	s.PublishCommand(models.EnforcerCommand{
+		Action:        "ban",
+		IPs:           ev.BannedIPs,
+		DurationSec:   durSec,
+		Reason:        ev.PanelName + ":" + ev.Email,
+		TargetGroup:   ev.TargetGroup,
+		SourceAgentID: srcAgent,
+	})
 
 	if cb != nil {
 		go cb(ev)

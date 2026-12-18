@@ -233,3 +233,45 @@ func TestXrayProtobufDecoders(t *testing.T) {
 		t.Errorf("unexpected timestamps: %+v", parsed["sample.user"])
 	}
 }
+
+func TestReadNodeClientIPsV312Schema(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE node_client_ips (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			node_uuid TEXT,
+			client_email TEXT,
+			ips TEXT
+		);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO node_client_ips (node_uuid, client_email, ips) VALUES
+		('62673f30-ff0e-4d91-a2b6-6306fea183f1', 'Maryampoiu', '[{"ip":"86.55.30.54","timestamp":1797594237},{"ip":"127.0.0.1","timestamp":1797594237}]'),
+		('62673f30-ff0e-4d91-a2b6-6306fea183f1', 'Teacher013.new', '[{"ip":"46.100.70.195","timestamp":1797594237}]')
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	reader := NewDBReader(dbPath, "")
+	got := reader.ReadNodeClientIPs()
+	if len(got) != 2 {
+		t.Fatalf("expected 2 node clients, got %+v", got)
+	}
+	if got["Maryampoiu"]["86.55.30.54"] != 1797594237 {
+		t.Fatalf("unexpected Maryampoiu node IP map: %+v", got["Maryampoiu"])
+	}
+	if _, hasLoopback := got["Maryampoiu"]["127.0.0.1"]; hasLoopback {
+		t.Fatalf("loopback IP must be excluded from node_client_ips")
+	}
+	if got["Teacher013.new"]["46.100.70.195"] != 1797594237 {
+		t.Fatalf("unexpected Teacher013.new node IP map: %+v", got["Teacher013.new"])
+	}
+}

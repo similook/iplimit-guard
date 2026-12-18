@@ -58,13 +58,14 @@ type ActiveBan struct {
 // EnforcerCommand is dispatched to Iran Enforcers (or Standalone Iran Panels)
 // via instant Long-Polling or local execution.
 type EnforcerCommand struct {
-	Seq         uint64   `json:"seq"`
-	Action      string   `json:"action"` // "ban", "unban", "unban_all", "sync_whitelist"
-	IPs         []string `json:"ips,omitempty"`
-	DurationSec int      `json:"duration_sec,omitempty"`
-	Reason      string   `json:"reason,omitempty"`
-	TargetGroup string   `json:"target_group,omitempty"`
-	CreatedAt   int64    `json:"created_at"`
+	Seq           uint64   `json:"seq"`
+	Action        string   `json:"action"` // "ban", "unban", "unban_all", "sync_whitelist"
+	IPs           []string `json:"ips,omitempty"`
+	DurationSec   int      `json:"duration_sec,omitempty"`
+	Reason        string   `json:"reason,omitempty"`
+	TargetGroup   string   `json:"target_group,omitempty"`
+	SourceAgentID string   `json:"source_agent_id,omitempty"` // Skips duplicate local re-ban on originating panel+enforcer
+	CreatedAt     int64    `json:"created_at"`
 }
 
 // AgentHeartbeat reports status of each connected Panel or Iran Tunnel Enforcer to the Hub.

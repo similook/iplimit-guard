@@ -26,7 +26,7 @@ import (
 	"iplimit-guard/internal/web"
 )
 
-const version = "2.2.2"
+const version = "2.3.0"
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -173,6 +173,10 @@ func runCheck(args []string) {
 			} else {
 				fmt.Printf("[OK]   Xray API (%s): connected (%d users currently online)\n", apiAddr, len(online))
 			}
+			if nodeObs := reader.ReadNodeClientIPs(); len(nodeObs) > 0 {
+				liveNodeUsers := countFreshUsers(nodeObs, time.Now().Unix(), 60)
+				fmt.Printf("[OK]   Remote 3x-ui Nodes (node_client_ips): %d users tracked (%d active now)\n", len(nodeObs), liveNodeUsers)
+			}
 		}
 	}
 
@@ -314,6 +318,9 @@ func runDaemon(args []string) {
 		}
 		switch cmd.Action {
 		case "ban":
+			if cmd.SourceAgentID != "" && cmd.SourceAgentID == cfg.AgentID {
+				return
+			}
 			if enforcer != nil {
 				n := enforcer.BanIPs(cmd.IPs, cmd.DurationSec)
 				log.Printf("[Enforcer] Applied kernel ban on %d IPs (%v) for %ds [reason: %s]", n, cmd.IPs, cmd.DurationSec, cmd.Reason)
@@ -523,16 +530,29 @@ func runDaemon(args []string) {
 					lastXrayOK.Store(true)
 				} else {
 					lastXrayOK.Store(false)
+					observed = make(map[string]map[string]int64)
 					// Try optional access.log fallback if configured
 					if logObs, lErr := logTailer.ReadNewObservations(); lErr == nil && len(logObs) > 0 {
-						observed = logObs
-					} else {
-						log.Printf("[Panel] Xray Stats API (%s) unavailable: %v", apiAddr, apiErr)
-						return nextInterval
+						mergeObserved(observed, logObs)
 					}
 				}
 
-				lastOnlineUsers.Store(int64(len(observed)))
+				// Also merge live remote-node client IPs from 3x-ui v3.x `node_client_ips` table
+				// (supports hybrid setups where an Iran Master Panel has both local Outbounds AND remote Nodes!)
+				if nodeObs := dbReader.ReadNodeClientIPs(); len(nodeObs) > 0 {
+					if observed == nil {
+						observed = make(map[string]map[string]int64)
+					}
+					mergeObserved(observed, nodeObs)
+				}
+
+				if apiErr != nil && len(observed) == 0 {
+					log.Printf("[Panel] Xray Stats API (%s) unavailable: %v", apiAddr, apiErr)
+					return nextInterval
+				}
+
+				nowUnix := time.Now().Unix()
+				lastOnlineUsers.Store(int64(countFreshUsers(observed, nowUnix, 60)))
 
 				defLimit := cfg.Panel.DefaultLimitIP
 				if panelOverride, ok := dyn.PanelDefaultLimitIP[cfg.AgentID]; ok && panelOverride > 0 {
@@ -644,4 +664,35 @@ func extractURLHostPort(rawURL string) (string, int) {
 		return h, p
 	}
 	return u.Host, 0
+}
+
+func mergeObserved(dst, src map[string]map[string]int64) {
+	for email, ips := range src {
+		if len(ips) == 0 {
+			continue
+		}
+		cur := dst[email]
+		if cur == nil {
+			cur = make(map[string]int64, len(ips))
+			dst[email] = cur
+		}
+		for ip, ts := range ips {
+			if prev, ok := cur[ip]; !ok || ts > prev {
+				cur[ip] = ts
+			}
+		}
+	}
+}
+
+func countFreshUsers(obs map[string]map[string]int64, nowUnix, maxAgeSec int64) int {
+	n := 0
+	for _, ips := range obs {
+		for _, ts := range ips {
+			if ts <= 0 || nowUnix-ts <= maxAgeSec {
+				n++
+				break
+			}
+		}
+	}
+	return n
 }
