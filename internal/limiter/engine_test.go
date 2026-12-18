@@ -405,3 +405,57 @@ func TestCGNATSame24PoolCountedAsSingleUser(t *testing.T) {
 		t.Fatalf("expected CGNAT pool 91.106.40.0/24 to stay allowed, got %+v", evs2[0].AllowedIPs)
 	}
 }
+
+func TestMultiConfigSameSubIDEnforcedTogether(t *testing.T) {
+	eng := NewEngine("podev", "podev", "podev", 45, 55)
+	allow := NewAllowlist()
+	// One subscription (`sub_shared_1`) has 3 separate configs with different emails on 3 inbounds!
+	clients := map[string]models.ClientInfo{
+		"ali-cfg1": {Email: "ali-cfg1", UID: "u1", SubID: "sub_shared_1", LimitIP: 1, Enable: true},
+		"ali-cfg2": {Email: "ali-cfg2", UID: "u2", SubID: "sub_shared_1", LimitIP: 1, Enable: true},
+		"ali-cfg3": {Email: "ali-cfg3", UID: "u3", SubID: "sub_shared_1", LimitIP: 0, Enable: true},
+	}
+
+	t0 := int64(6000000)
+	// Person 1 uses Config 1 (5.120.1.1)
+	_ = eng.Evaluate(EvaluateParams{
+		NowUnix:           t0,
+		Observed:          map[string]map[string]int64{"ali-cfg1": {"5.120.1.1": t0}},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	// Person 2 connects simultaneously using Config 3 (91.98.2.2) from the SAME subscription!
+	t1 := t0 + 5
+	_ = eng.Evaluate(EvaluateParams{
+		NowUnix: t1,
+		Observed: map[string]map[string]int64{
+			"ali-cfg1": {"5.120.1.1": t1},
+			"ali-cfg3": {"91.98.2.2": t1},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	// 15s later: both actively pushing traffic on 2 different configs of the SAME sub -> caught & banned!
+	t2 := t1 + 15
+	evs := eng.Evaluate(EvaluateParams{
+		NowUnix: t2,
+		Observed: map[string]map[string]int64{
+			"ali-cfg1": {"5.120.1.1": t2},
+			"ali-cfg3": {"91.98.2.2": t2},
+		},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	if len(evs) != 1 || len(evs[0].BannedIPs) != 1 || evs[0].BannedIPs[0] != "91.98.2.2" {
+		t.Fatalf("expected cross-config same-sub_id violation to ban 91.98.2.2, got %+v", evs)
+	}
+	if len(evs[0].AllowedIPs) != 1 || evs[0].AllowedIPs[0] != "5.120.1.1" {
+		t.Fatalf("expected original user 5.120.1.1 to stay allowed, got %+v", evs[0].AllowedIPs)
+	}
+}

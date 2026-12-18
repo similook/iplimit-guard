@@ -235,14 +235,7 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 			delete(e.sessions, email)
 		}
 	}
-	// Prune stale pending verifications (e.g. user went completely offline)
-	for email, pv := range e.pendingVerify {
-		if now-pv.StartedAt > 90 || len(p.Observed[email]) == 0 {
-			delete(e.pendingVerify, email)
-		}
-	}
-
-	// Build fast lookup set of active temporary client exemptions (email / uid)
+	// Build fast lookup set of active temporary client exemptions (email / uid / sub_id)
 	var exemptSet map[string]struct{}
 	if len(p.ExemptClients) > 0 {
 		exemptSet = make(map[string]struct{}, len(p.ExemptClients)*2)
@@ -258,37 +251,96 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 		}
 	}
 
-	var violations []models.ViolationEvent
-
-	// Deterministic order across emails
-	emails := make([]string, 0, len(p.Observed))
-	for em := range p.Observed {
-		emails = append(emails, em)
+	// Aggregate all observed configs belonging to the SAME subscription (`sub_id`) into a single
+	// unified bucket so that 2 users connecting to 2 DIFFERENT configs inside the same sub
+	// (even with different emails across multiple inbounds) are enforced together as 1 subscription!
+	type subBucket struct {
+		groupKey string
+		client   models.ClientInfo
+		limit    int
+		exempt   bool
+		obsIPs   map[string]int64
 	}
-	sort.Strings(emails)
+	buckets := make(map[string]*subBucket, len(p.Observed))
+	obsEmails := make([]string, 0, len(p.Observed))
+	for em := range p.Observed {
+		obsEmails = append(obsEmails, em)
+	}
+	sort.Strings(obsEmails)
 
-	for _, email := range emails {
-		obsIPs := p.Observed[email]
+	for _, em := range obsEmails {
+		obsIPs := p.Observed[em]
 		if len(obsIPs) == 0 {
 			continue
 		}
-
-		client, exists := p.Clients[email]
+		client, exists := p.Clients[em]
 		if !exists || !client.Enable {
 			continue
 		}
 
-		// Skip IP-limit enforcement while this config has an active temporary grace period (e.g. admin testing)
+		subKey := strings.ToLower(strings.TrimSpace(client.SubID))
+		groupKey := em
+		if subKey != "" {
+			groupKey = "sub:" + subKey
+		}
+
+		b := buckets[groupKey]
+		if b == nil {
+			b = &subBucket{
+				groupKey: groupKey,
+				client:   client,
+				obsIPs:   make(map[string]int64, len(obsIPs)),
+			}
+			buckets[groupKey] = b
+		}
+		// Pick the tightest positive LimitIP across all configs in this subscription
+		if client.LimitIP > 0 && (b.limit <= 0 || client.LimitIP < b.limit) {
+			b.limit = client.LimitIP
+		}
 		if len(exemptSet) > 0 {
 			_, emEx := exemptSet[strings.ToLower(strings.TrimSpace(client.Email))]
 			_, uidEx := exemptSet[strings.ToLower(strings.TrimSpace(client.UID))]
-			if emEx || (client.UID != "" && uidEx) {
-				delete(e.sessions, email)
-				continue
+			_, subEx := exemptSet[subKey]
+			if emEx || (client.UID != "" && uidEx) || (subKey != "" && subEx) {
+				b.exempt = true
 			}
 		}
+		for rawIP, ts := range obsIPs {
+			if prev, ok := b.obsIPs[rawIP]; !ok || ts > prev {
+				b.obsIPs[rawIP] = ts
+			}
+		}
+	}
 
-		limit := client.LimitIP
+	// Prune stale pending verifications (e.g. subscription went completely offline)
+	for gk, pv := range e.pendingVerify {
+		if now-pv.StartedAt > 90 || buckets[gk] == nil {
+			delete(e.pendingVerify, gk)
+		}
+	}
+
+	var violations []models.ViolationEvent
+
+	// Deterministic order across subscription/client buckets
+	groupKeys := make([]string, 0, len(buckets))
+	for gk := range buckets {
+		groupKeys = append(groupKeys, gk)
+	}
+	sort.Strings(groupKeys)
+
+	for _, email := range groupKeys {
+		b := buckets[email]
+		obsIPs := b.obsIPs
+		client := b.client
+
+		// Skip IP-limit enforcement while this subscription/config has an active temporary grace period
+		if b.exempt {
+			delete(e.sessions, email)
+			delete(e.pendingVerify, email)
+			continue
+		}
+
+		limit := b.limit
 		if limit <= 0 {
 			limit = p.DefaultLimitIP
 		}
@@ -446,12 +498,12 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 		for _, s := range toBan {
 			for _, ip := range s.IPs {
 				bannedStrs = append(bannedStrs, ip)
-				e.activeBans[ip] = banEntry{
-					BannedAt:  now,
-					ExpiresAt: now + banSeconds,
-					Email:     email,
-					UID:       client.UID,
-				}
+					e.activeBans[ip] = banEntry{
+						BannedAt:  now,
+						ExpiresAt: now + banSeconds,
+						Email:     client.Email,
+						UID:       client.UID,
+					}
 				// Remove banned IP from active userSessions; once its 10m ban expires,
 				// if it reconnects with fresh traffic it will be added fresh and re-tested!
 				delete(userSessions, ip)

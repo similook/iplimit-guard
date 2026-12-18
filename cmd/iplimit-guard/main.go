@@ -26,7 +26,7 @@ import (
 	"iplimit-guard/internal/web"
 )
 
-const version = "2.3.2"
+const version = "2.4.0"
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -51,6 +51,8 @@ func main() {
 		runEnableOnlineStats(os.Args[2:])
 	case "check":
 		runCheck(os.Args[2:])
+	case "inspect":
+		runInspect(os.Args[2:])
 	case "uninstall":
 		runUninstall(os.Args[2:])
 	case "version", "-v", "--version":
@@ -215,6 +217,78 @@ func runCheck(args []string) {
 				fmt.Printf("[OK]   Central Hub (%s): connected & authenticated\n", cfg.HubConn.HubURL)
 			}
 		}
+	}
+}
+
+func runInspect(args []string) {
+	fs := flag.NewFlagSet("inspect", flag.ExitOnError)
+	cfgPath := fs.String("config", "/etc/iplimit-guard/config.yaml", "Path to config.yaml")
+	_ = fs.Parse(args)
+	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if query == "" {
+		fmt.Println("Usage: iplimit-guard inspect [-config /etc/iplimit-guard/config.yaml] <email_or_subid>")
+		os.Exit(1)
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		log.Fatalf("[ERROR] Failed to read config: %v", err)
+	}
+	reader := sanaei.NewDBReader(cfg.Panel.DBPath, cfg.Panel.XrayConfigPath)
+	clients, apiAddr, protIPs, panelVer, err := reader.LoadSnapshot()
+	if err != nil {
+		log.Fatalf("[ERROR] DB read failed: %v", err)
+	}
+	if cfg.Panel.XrayAPIServer != "" {
+		apiAddr = cfg.Panel.XrayAPIServer
+	}
+	xcli := sanaei.NewXrayStatsClient()
+	defer xcli.Close()
+	localObs, xErr := xcli.GetOnlineUserIPs(context.Background(), apiAddr)
+	nodeObs := reader.ReadNodeClientIPs()
+	allow := limiter.NewAllowlist(append(append([]string{}, cfg.Enforcer.ProtectedIPs...), protIPs...)...)
+
+	qLow := strings.ToLower(query)
+	now := time.Now().Unix()
+	fmt.Printf("[*] Inspect %q on %s (%s)\n", query, cfg.AgentName, panelVer)
+	if xErr != nil {
+		fmt.Printf("[WARN] Local Xray API (%s): %v\n", apiAddr, xErr)
+	}
+	matched := 0
+	for em, cl := range clients {
+		if !strings.Contains(strings.ToLower(em), qLow) &&
+			!strings.Contains(strings.ToLower(cl.SubID), qLow) &&
+			!strings.Contains(strings.ToLower(cl.UID), qLow) {
+			continue
+		}
+		matched++
+		fmt.Printf("\nClient: %q | UID=%s | SubID=%q | LimitIP=%d | Enable=%v\n",
+			cl.Email, cl.UID, cl.SubID, cl.LimitIP, cl.Enable)
+		if lips := localObs[em]; len(lips) > 0 {
+			for ip, ts := range lips {
+				wl := ""
+				if allow.Contains(ip) {
+					wl = " [WHITELISTED]"
+				}
+				fmt.Printf("  [Local Xray] %s (age=%ds)%s\n", ip, now-ts, wl)
+			}
+		} else {
+			fmt.Println("  [Local Xray] (none)")
+		}
+		if nips := nodeObs[em]; len(nips) > 0 {
+			for ip, ts := range nips {
+				wl := ""
+				if allow.Contains(ip) {
+					wl = " [WHITELISTED]"
+				}
+				fmt.Printf("  [Node DB]    %s (age=%ds)%s\n", ip, now-ts, wl)
+			}
+		} else {
+			fmt.Println("  [Node DB]    (none)")
+		}
+	}
+	if matched == 0 {
+		fmt.Printf("No clients matched %q in %s\n", query, cfg.Panel.DBPath)
 	}
 }
 
