@@ -224,17 +224,6 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 		}
 	}
 
-	// 2. Prune idle sessions across all clients so disconnected users free their slot
-	for email, ipMap := range e.sessions {
-		for ip, sess := range ipMap {
-			if now-sess.LastSeen > e.slotHoldSec {
-				delete(ipMap, ip)
-			}
-		}
-		if len(ipMap) == 0 {
-			delete(e.sessions, email)
-		}
-	}
 	// Build fast lookup set of active temporary client exemptions (email / uid / sub_id)
 	var exemptSet map[string]struct{}
 	if len(p.ExemptClients) > 0 {
@@ -381,9 +370,17 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 			} else {
 				userSessions[ip] = &ipSession{
 					IP:        ip,
-					FirstSeen: now,
+					FirstSeen: lastSeen,
 					LastSeen:  lastSeen,
 				}
+			}
+		}
+
+		// Prune idle/disconnected IPs for this subscription AFTER refreshing live obsIPs
+		// so long-connected users keep their original FirstSeen across 60s/120s/300s scan intervals!
+		for ip, sess := range userSessions {
+			if now-sess.LastSeen > e.slotHoldSec {
+				delete(userSessions, ip)
 			}
 		}
 
@@ -528,6 +525,21 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 				BanSeconds:   int(banSeconds),
 				Timestamp:    now,
 			})
+		}
+	}
+
+	// Prune idle sessions for subscriptions that were not observed at all in this tick
+	for gk, ipMap := range e.sessions {
+		if buckets[gk] != nil {
+			continue
+		}
+		for ip, sess := range ipMap {
+			if now-sess.LastSeen > e.slotHoldSec {
+				delete(ipMap, ip)
+			}
+		}
+		if len(ipMap) == 0 {
+			delete(e.sessions, gk)
 		}
 	}
 

@@ -459,3 +459,66 @@ func TestMultiConfigSameSubIDEnforcedTogether(t *testing.T) {
 		t.Fatalf("expected original user 5.120.1.1 to stay allowed, got %+v", evs[0].AllowedIPs)
 	}
 }
+
+func TestFirstSeenPreservedAcross60sScanInterval(t *testing.T) {
+	for _, tc := range []struct {
+		strategy   string
+		wantBanned string
+		wantKept   string
+	}{
+		// Notice IP string ordering: "5.120.1.1" > "2.180.9.9" alphabetically — proves FirstSeen decides, NOT IP string!
+		{strategy: "ban_oldest", wantBanned: "5.120.1.1", wantKept: "2.180.9.9"},
+		{strategy: "ban_newest", wantBanned: "2.180.9.9", wantKept: "5.120.1.1"},
+	} {
+		t.Run(tc.strategy, func(t *testing.T) {
+			eng := NewEngine("v34", "v34", "v34", 45, 55)
+			allow := NewAllowlist()
+			clients := map[string]models.ClientInfo{
+				"testlimit": {Email: "testlimit", UID: "u-tl", SubID: "sub-tl", LimitIP: 1, Enable: true},
+			}
+
+			t0 := int64(7000000)
+			// Scan 1 (t=0): Device 1 (5.120.1.1) connects first
+			_ = eng.Evaluate(EvaluateParams{
+				NowUnix:           t0,
+				Observed:          map[string]map[string]int64{"testlimit": {"5.120.1.1": t0}},
+				Clients:           clients,
+				BanMinutes:        10,
+				SelectionStrategy: tc.strategy,
+				Allowlist:         allow,
+			})
+
+			// Scan 2 (t=60, strictly > slotHoldSec 55s!): Device 1 is STILL active AND Device 2 (2.180.9.9) joins!
+			t1 := t0 + 60
+			_ = eng.Evaluate(EvaluateParams{
+				NowUnix: t1,
+				Observed: map[string]map[string]int64{
+					"testlimit": {"5.120.1.1": t1, "2.180.9.9": t1},
+				},
+				Clients:           clients,
+				BanMinutes:        10,
+				SelectionStrategy: tc.strategy,
+				Allowlist:         allow,
+			})
+
+			// Scan 3 (t=75, +15s confirmation): both active
+			t2 := t1 + 15
+			evs := eng.Evaluate(EvaluateParams{
+				NowUnix: t2,
+				Observed: map[string]map[string]int64{
+					"testlimit": {"5.120.1.1": t2, "2.180.9.9": t2},
+				},
+				Clients:           clients,
+				BanMinutes:        10,
+				SelectionStrategy: tc.strategy,
+				Allowlist:         allow,
+			})
+			if len(evs) != 1 || len(evs[0].BannedIPs) != 1 || evs[0].BannedIPs[0] != tc.wantBanned {
+				t.Fatalf("[%s] expected banned=%s, got %+v", tc.strategy, tc.wantBanned, evs)
+			}
+			if len(evs[0].AllowedIPs) != 1 || evs[0].AllowedIPs[0] != tc.wantKept {
+				t.Fatalf("[%s] expected kept=%s, got %+v", tc.strategy, tc.wantKept, evs)
+			}
+		})
+	}
+}
