@@ -345,3 +345,63 @@ func TestTwoConcurrentUsersConfirmedBanOldest(t *testing.T) {
 		t.Fatalf("expected 91.98.1.2 to stay allowed, got %+v", evs2[0].AllowedIPs)
 	}
 }
+
+func TestCGNATSame24PoolCountedAsSingleUser(t *testing.T) {
+	eng := NewEngine("v12", "v12", "kharej", 45, 55)
+	allow := NewAllowlist()
+	clients := map[string]models.ClientInfo{
+		"Ali..20": {Email: "Ali..20", UID: "u-ali20", LimitIP: 1, Enable: true},
+	}
+
+	t0 := int64(5000000)
+	// Single user behind Iranian CGNAT spraying 15 simultaneous IPs inside 91.106.40.0/24 -> 0 violations!
+	cgnatObs := map[string]int64{}
+	for _, lastOctet := range []string{"4", "6", "15", "16", "20", "22", "27", "29", "30", "31", "34", "35", "36", "40", "58"} {
+		cgnatObs["91.106.40."+lastOctet] = t0
+	}
+	evs := eng.Evaluate(EvaluateParams{
+		NowUnix:           t0,
+		Observed:          map[string]map[string]int64{"Ali..20": cgnatObs},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	if len(evs) != 0 || eng.HasPendingVerifications() {
+		t.Fatalf("expected 0 violations and no pending verify for single-user /24 CGNAT pool, got evs=%+v pending=%v", evs, eng.HasPendingVerifications())
+	}
+
+	// Now a 2nd real person connects from a DIFFERENT subnet (37.98.12.5) alongside the CGNAT user -> caught & banned!
+	t1 := t0 + 10
+	obs1 := map[string]int64{"37.98.12.5": t1}
+	for ip := range cgnatObs {
+		obs1[ip] = t1
+	}
+	_ = eng.Evaluate(EvaluateParams{
+		NowUnix:           t1,
+		Observed:          map[string]map[string]int64{"Ali..20": obs1},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	t2 := t1 + 15
+	obs2 := map[string]int64{"37.98.12.5": t2}
+	for ip := range cgnatObs {
+		obs2[ip] = t2
+	}
+	evs2 := eng.Evaluate(EvaluateParams{
+		NowUnix:           t2,
+		Observed:          map[string]map[string]int64{"Ali..20": obs2},
+		Clients:           clients,
+		BanMinutes:        10,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	if len(evs2) != 1 || len(evs2[0].BannedIPs) != 1 || evs2[0].BannedIPs[0] != "37.98.12.5" {
+		t.Fatalf("expected 2nd user 37.98.12.5 to be banned while CGNAT pool stays allowed, got %+v", evs2)
+	}
+	if len(evs2[0].AllowedIPs) != 1 || evs2[0].AllowedIPs[0] != "91.106.40.0/24" {
+		t.Fatalf("expected CGNAT pool 91.106.40.0/24 to stay allowed, got %+v", evs2[0].AllowedIPs)
+	}
+}

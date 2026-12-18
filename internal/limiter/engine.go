@@ -3,6 +3,7 @@ package limiter
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"net"
 	"sort"
 	"strings"
@@ -349,7 +350,7 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 			}
 		}
 
-		if len(candidates) <= limit {
+		if len(collapseCGNATSlots(candidates)) <= limit {
 			delete(e.pendingVerify, email)
 			continue
 		}
@@ -396,59 +397,65 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 			delete(userSessions, sip)
 		}
 
-		if len(provenLive) <= limit {
-			if len(userSessions) <= limit || now-pv.StartedAt >= 35 {
+		provenSlots := collapseCGNATSlots(provenLive)
+		if len(provenSlots) <= limit {
+			if len(collapseCGNATSlots(collectActiveSessions(userSessions, now, e.slotHoldSec))) <= limit || now-pv.StartedAt >= 35 {
 				delete(e.pendingVerify, email)
 			}
 			continue
 		}
 
-		// Confirmed: > limit IPs are genuinely active simultaneously!
+		// Confirmed: > limit logical users/slots are genuinely active simultaneously!
 		delete(e.pendingVerify, email)
-		candidates = provenLive
 
 		// Sort ascending by FirstSeen (oldest connection first, newest connection last)
-		sort.Slice(candidates, func(i, j int) bool {
-			if candidates[i].FirstSeen != candidates[j].FirstSeen {
-				return candidates[i].FirstSeen < candidates[j].FirstSeen
+		sort.Slice(provenSlots, func(i, j int) bool {
+			if provenSlots[i].FirstSeen != provenSlots[j].FirstSeen {
+				return provenSlots[i].FirstSeen < provenSlots[j].FirstSeen
 			}
-			if candidates[i].LastSeen != candidates[j].LastSeen {
-				return candidates[i].LastSeen < candidates[j].LastSeen
+			if provenSlots[i].LastSeen != provenSlots[j].LastSeen {
+				return provenSlots[i].LastSeen < provenSlots[j].LastSeen
 			}
-			return candidates[i].IP < candidates[j].IP
+			return provenSlots[i].Key < provenSlots[j].Key
 		})
 
-		var kept []*ipSession
-		var toBan []*ipSession
+		var kept []*userSlot
+		var toBan []*userSlot
 
 		if p.SelectionStrategy == "ban_oldest" {
-			// Keep newest `limit` IPs, ban older ones
-			cutoff := len(candidates) - limit
-			toBan = candidates[:cutoff]
-			kept = candidates[cutoff:]
+			// Keep newest `limit` slots, ban older ones
+			cutoff := len(provenSlots) - limit
+			toBan = provenSlots[:cutoff]
+			kept = provenSlots[cutoff:]
 		} else {
-			// Default ("ban_newest"): Keep first `limit` IPs (original user), ban newer excess IPs!
-			kept = candidates[:limit]
-			toBan = candidates[limit:]
+			// Default ("ban_newest"): Keep first `limit` slots (original user), ban newer excess slots!
+			kept = provenSlots[:limit]
+			toBan = provenSlots[limit:]
 		}
 
 		allowedStrs := make([]string, 0, len(kept))
 		for _, s := range kept {
-			allowedStrs = append(allowedStrs, s.IP)
+			if s.IsCGNAT {
+				allowedStrs = append(allowedStrs, s.Key)
+			} else {
+				allowedStrs = append(allowedStrs, s.IPs...)
+			}
 		}
 
 		bannedStrs := make([]string, 0, len(toBan))
 		for _, s := range toBan {
-			bannedStrs = append(bannedStrs, s.IP)
-			e.activeBans[s.IP] = banEntry{
-				BannedAt:  now,
-				ExpiresAt: now + banSeconds,
-				Email:     email,
-				UID:       client.UID,
+			for _, ip := range s.IPs {
+				bannedStrs = append(bannedStrs, ip)
+				e.activeBans[ip] = banEntry{
+					BannedAt:  now,
+					ExpiresAt: now + banSeconds,
+					Email:     email,
+					UID:       client.UID,
+				}
+				// Remove banned IP from active userSessions; once its 10m ban expires,
+				// if it reconnects with fresh traffic it will be added fresh and re-tested!
+				delete(userSessions, ip)
 			}
-			// Remove banned IP from active userSessions; once its 10m ban expires,
-			// if it reconnects with fresh traffic it will be added fresh and re-tested!
-			delete(userSessions, s.IP)
 		}
 
 		if len(bannedStrs) > 0 {
@@ -563,4 +570,90 @@ func newEventID() string {
 	var b [6]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
+}
+
+type userSlot struct {
+	Key       string
+	IPs       []string
+	FirstSeen int64
+	LastSeen  int64
+	IsCGNAT   bool
+}
+
+func collectActiveSessions(userSessions map[string]*ipSession, now, slotHoldSec int64) []*ipSession {
+	out := make([]*ipSession, 0, len(userSessions))
+	for _, sess := range userSessions {
+		if now-sess.LastSeen <= slotHoldSec {
+			out = append(out, sess)
+		}
+	}
+	return out
+}
+
+// collapseCGNATSlots protects legitimate single users behind Iranian ISP/mobile Carrier-Grade NAT
+// pools (e.g. 91.106.40.0/24 spraying every TCP socket across 10-50 IPs in the exact same /24).
+// Whenever >= 3 simultaneous IPs for a client share the exact same IPv4 /24 prefix, they are
+// consolidated into 1 logical user slot. Pairs of 2 IPs in a /24 stay separate so 2-user sharing
+// on the same ISP is still detected normally.
+func collapseCGNATSlots(sessions []*ipSession) []*userSlot {
+	if len(sessions) == 0 {
+		return nil
+	}
+	by24 := make(map[string][]*ipSession)
+	var nonV4 []*ipSession
+	for _, s := range sessions {
+		p := net.ParseIP(s.IP)
+		if p != nil {
+			if v4 := p.To4(); v4 != nil {
+				prefix := fmt.Sprintf("%d.%d.%d.0/24", v4[0], v4[1], v4[2])
+				by24[prefix] = append(by24[prefix], s)
+				continue
+			}
+		}
+		nonV4 = append(nonV4, s)
+	}
+
+	slots := make([]*userSlot, 0, len(sessions))
+	for prefix, grp := range by24 {
+		if len(grp) >= 3 {
+			first := grp[0].FirstSeen
+			last := grp[0].LastSeen
+			ips := make([]string, 0, len(grp))
+			for _, s := range grp {
+				ips = append(ips, s.IP)
+				if s.FirstSeen < first {
+					first = s.FirstSeen
+				}
+				if s.LastSeen > last {
+					last = s.LastSeen
+				}
+			}
+			sort.Strings(ips)
+			slots = append(slots, &userSlot{
+				Key:       prefix,
+				IPs:       ips,
+				FirstSeen: first,
+				LastSeen:  last,
+				IsCGNAT:   true,
+			})
+		} else {
+			for _, s := range grp {
+				slots = append(slots, &userSlot{
+					Key:       s.IP,
+					IPs:       []string{s.IP},
+					FirstSeen: s.FirstSeen,
+					LastSeen:  s.LastSeen,
+				})
+			}
+		}
+	}
+	for _, s := range nonV4 {
+		slots = append(slots, &userSlot{
+			Key:       s.IP,
+			IPs:       []string{s.IP},
+			FirstSeen: s.FirstSeen,
+			LastSeen:  s.LastSeen,
+		})
+	}
+	return slots
 }
