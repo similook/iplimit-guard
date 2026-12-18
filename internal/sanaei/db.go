@@ -128,38 +128,62 @@ func (r *DBReader) LoadSnapshot() (clients map[string]models.ClientInfo, apiAddr
 		}
 	}
 
-	// 2. Overlay from normalized `clients` table if present (3x-ui v3.10+)
+	// 2. Overlay from normalized `clients` table if present (3x-ui v3.10+ / v3.12+)
+	// Dynamically inspect columns via PRAGMA table_info because 3x-ui v3.10–v3.12 uses `uuid` (not `uid`)
+	// and may include/omit `password`, `auth`, `sub_id`, etc. across versions.
 	if hasClientsTable {
-		cRows, cErr := db.Query(`
-			SELECT c.email, c.uid, c.password, c.sub_id, c.limit_ip, c.enable
-			FROM clients c
-		`)
-		if cErr == nil {
-			defer cRows.Close()
-			for cRows.Next() {
-				var (
-					email, uid, pwd, subID sql.NullString
-					limitIP                int
-					cEnable                bool
-				)
-				if err := cRows.Scan(&email, &uid, &pwd, &subID, &limitIP, &cEnable); err != nil {
-					continue
+		colSet := tableColumns(db, "clients")
+		if colSet["email"] && colSet["limit_ip"] && colSet["enable"] {
+			uidExpr := "''"
+			if colSet["uuid"] {
+				uidExpr = "COALESCE(uuid, '')"
+			} else if colSet["uid"] {
+				uidExpr = "COALESCE(uid, '')"
+			}
+			pwdExpr := "''"
+			if colSet["password"] {
+				pwdExpr = "COALESCE(password, '')"
+			}
+			authExpr := "''"
+			if colSet["auth"] {
+				authExpr = "COALESCE(auth, '')"
+			}
+			subExpr := "''"
+			if colSet["sub_id"] {
+				subExpr = "COALESCE(sub_id, '')"
+			}
+			q := fmt.Sprintf(
+				`SELECT COALESCE(email, ''), %s, %s, %s, %s, COALESCE(limit_ip, 0), COALESCE(enable, 1) FROM clients`,
+				uidExpr, pwdExpr, authExpr, subExpr,
+			)
+			cRows, cErr := db.Query(q)
+			if cErr == nil {
+				defer cRows.Close()
+				for cRows.Next() {
+					var (
+						email, uid, pwd, auth, subID string
+						limitIP                      int
+						cEnable                      bool
+					)
+					if err := cRows.Scan(&email, &uid, &pwd, &auth, &subID, &limitIP, &cEnable); err != nil {
+						continue
+					}
+					em := strings.TrimSpace(email)
+					if em == "" {
+						continue
+					}
+					info := clients[em]
+					info.Email = em
+					if resolvedUID := firstNonEmpty(uid, pwd, auth); resolvedUID != "" {
+						info.UID = resolvedUID
+					}
+					if subID != "" {
+						info.SubID = subID
+					}
+					info.LimitIP = limitIP
+					info.Enable = cEnable
+					clients[em] = info
 				}
-				em := strings.TrimSpace(email.String)
-				if em == "" {
-					continue
-				}
-				info := clients[em]
-				info.Email = em
-				if resolvedUID := firstNonEmpty(uid.String, pwd.String); resolvedUID != "" {
-					info.UID = resolvedUID
-				}
-				if subID.String != "" {
-					info.SubID = subID.String
-				}
-				info.LimitIP = limitIP
-				info.Enable = cEnable
-				clients[em] = info
 			}
 		}
 	}
@@ -366,6 +390,25 @@ func tableExists(db *sql.DB, name string) bool {
 	var found string
 	err := db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&found)
 	return err == nil && found == name
+}
+
+func tableColumns(db *sql.DB, table string) map[string]bool {
+	cols := make(map[string]bool)
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return cols
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil {
+			cols[strings.ToLower(strings.TrimSpace(name))] = true
+		}
+	}
+	return cols
 }
 
 func firstNonEmpty(vals ...string) string {

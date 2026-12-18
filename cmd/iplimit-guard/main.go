@@ -26,7 +26,7 @@ import (
 	"iplimit-guard/internal/web"
 )
 
-const version = "2.3.0"
+const version = "2.3.1"
 
 func main() {
 	log.SetFlags(log.LstdFlags)

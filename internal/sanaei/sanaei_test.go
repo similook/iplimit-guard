@@ -275,3 +275,53 @@ func TestReadNodeClientIPsV312Schema(t *testing.T) {
 		t.Fatalf("unexpected Teacher013.new node IP map: %+v", got["Teacher013.new"])
 	}
 }
+
+func TestLoadSnapshotV312NormalizedClientsUUID(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "x-ui.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+		CREATE TABLE settings (id INTEGER PRIMARY KEY, key TEXT, value TEXT);
+		CREATE TABLE inbounds (id INTEGER PRIMARY KEY, tag TEXT, port INTEGER, protocol TEXT, enable INTEGER, settings TEXT);
+		CREATE TABLE clients (
+			id INTEGER PRIMARY KEY,
+			email TEXT,
+			sub_id TEXT,
+			uuid TEXT,
+			password TEXT,
+			auth TEXT,
+			limit_ip INTEGER,
+			enable INTEGER
+		);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO inbounds (tag, port, protocol, enable, settings) VALUES ('in-2086-tcp', 2086, 'vless', 1, '{"clients":[]}')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`INSERT INTO clients (email, sub_id, uuid, password, auth, limit_ip, enable) VALUES ('تستلیمیت', 'oih659nqdtx3glka', '6a9090d2-3cfe-4ae9-8e67-b640dd4085ed', '', '', 1, 1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	reader := NewDBReader(dbPath, "")
+	clients, _, _, ver, err := reader.LoadSnapshot()
+	if err != nil {
+		t.Fatalf("LoadSnapshot failed: %v", err)
+	}
+	if ver != "3x-ui v3.10+" {
+		t.Fatalf("expected 3x-ui v3.10+, got %s", ver)
+	}
+	cl, ok := clients["تستلیمیت"]
+	if !ok {
+		t.Fatalf("expected Persian client تستلیمیت from clients table, got %+v", clients)
+	}
+	if cl.UID != "6a9090d2-3cfe-4ae9-8e67-b640dd4085ed" || cl.LimitIP != 1 || !cl.Enable {
+		t.Fatalf("unexpected client metadata: %+v", cl)
+	}
+}
