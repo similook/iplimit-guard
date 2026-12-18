@@ -21,17 +21,13 @@ $shContent = [System.IO.File]::ReadAllText("scripts\install.sh").Replace("`r`n",
 [System.IO.File]::WriteAllText("dist\install.sh", $shContent, (New-Object System.Text.UTF8Encoding $false))
 
 Write-Host "[3/4] Downloading latest official XTLS/Xray-core Linux binaries (amd64 & arm64)..." -ForegroundColor Cyan
-$rel = Invoke-RestMethod -Uri "https://api.github.com/repos/XTLS/Xray-core/releases/latest"
-$xver = $rel.tag_name
-Write-Host "      Xray-core version: $xver"
-
 $amdZip = ".tmp-xray\xray-amd64.zip"
 $armZip = ".tmp-xray\xray-arm64.zip"
 if (-not (Test-Path $amdZip)) {
-    Invoke-WebRequest -Uri "https://github.com/XTLS/Xray-core/releases/download/$xver/Xray-linux-64.zip" -OutFile $amdZip -UseBasicParsing
+    Invoke-WebRequest -Uri "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip" -OutFile $amdZip -UseBasicParsing
 }
 if (-not (Test-Path $armZip)) {
-    Invoke-WebRequest -Uri "https://github.com/XTLS/Xray-core/releases/download/$xver/Xray-linux-arm64-v8a.zip" -OutFile $armZip -UseBasicParsing
+    Invoke-WebRequest -Uri "https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-arm64-v8a.zip" -OutFile $armZip -UseBasicParsing
 }
 
 Write-Host "[4/4] Packaging Offline Bundles (.tar.gz)..." -ForegroundColor Cyan
