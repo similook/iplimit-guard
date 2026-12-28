@@ -66,6 +66,10 @@ const I18N = {
     scan_interval_min: "هر چند دقیقه تست بگیرد؟ (دقیقه)",
     ban_duration_min: "آی‌پی غیرمجاز چند دقیقه قطع باشد؟ (دقیقه)",
     which_ip_cut: "کدام آی‌پی قطع شود؟ (جدید یا قدیمی)",
+    confirm_rounds_label: "سخت‌گیری تشخیص (تعداد نوبت تایید قبل از بن)",
+    rounds_1: "⚡ سخت‌گیر (۱ نوبت + ۱۵ ثانیه — بن فوری)",
+    rounds_2: "🛡 متعادل / پیشنهادی (۲ نوبت متوالی — نوبت اول ذخیره، نوبت دوم بن)",
+    rounds_3: "🕊 ملایم (۳ نوبت متوالی قبل از بن)",
     web_creds_title: "امنیت و ورود پنل وب",
     quick_unban_title: "🔓 آزادسازی فوری آی‌پی (هم‌زمان با ربات روی تمام سرورها)",
     unban_this_ip: "آزادسازی این آی‌پی",
@@ -170,6 +174,10 @@ const I18N = {
     scan_interval_min: "Check / Test Every (minutes)",
     ban_duration_min: "Disconnect / Ban Duration (minutes)",
     which_ip_cut: "Which IP Should Be Disconnected?",
+    confirm_rounds_label: "Confirmation Rounds Before Ban (Anti-Spam)",
+    rounds_1: "⚡ Strict (1 round + 15s — instant ban)",
+    rounds_2: "🛡 Balanced / Recommended (2 consecutive rounds — save 1st, ban 2nd)",
+    rounds_3: "🕊 Relaxed (3 consecutive rounds before ban)",
     web_creds_title: "Web Panel Access & Security",
     quick_unban_title: "🔓 Quick IP Unban (Instant Across All Servers & Synced with Bot)",
     unban_this_ip: "Unban This IP",
@@ -323,11 +331,12 @@ async function loadOverview() {
   $("kpi-users-val").textContent = d.total_online_users;
   $("kpi-bans-val").textContent = d.active_bans;
   const scanMin = ((d.scan_interval_sec || 60) / 60).toFixed(1).replace(/\.0$/, "");
+  const rounds = d.confirm_rounds || 2;
   const stratShort =
     d.selection_strategy === "ban_oldest"
       ? currentLang === "fa" ? "قطع قدیمی" : "Oldest"
       : currentLang === "fa" ? "قطع جدید" : "Newest";
-  $("kpi-policy-val").textContent = `Test: ${scanMin}m · Ban: ${d.ban_minutes}m · ${stratShort}`;
+  $("kpi-policy-val").textContent = `Test: ${scanMin}m ×${rounds} · Ban: ${d.ban_minutes}m · ${stratShort}`;
 
   $("ov-hub-url").textContent = d.hub_url;
   const secEl = $("ov-secret");
@@ -459,6 +468,7 @@ async function loadSettings() {
   $("set-scan-min").value = mins;
   $("set-def-limit").value = d.default_limit_ip || 0;
   $("set-strategy").value = d.selection_strategy || "ban_newest";
+  $("set-confirm-rounds").value = String(d.confirm_rounds || 2);
   $("set-web-user").value = d.web_username || "admin";
   $("set-web-pass").value = "";
 }
@@ -680,6 +690,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           bot_proxy_url: $("set-bot-proxy").value,
           ban_minutes: parseInt($("set-ban-mins").value, 10) || 10,
           scan_interval_sec: scanSec,
+          confirm_rounds: parseInt($("set-confirm-rounds").value, 10) || 2,
           default_limit_ip: parseInt($("set-def-limit").value, 10) || 0,
           selection_strategy: $("set-strategy").value,
           web_username: $("set-web-user").value,

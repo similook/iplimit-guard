@@ -234,6 +234,7 @@ func NewRuntimeState(path string, initialBanMin int, initialStrategy string, ini
 		settings: models.DynamicSettings{
 			BanMinutes:          initialBanMin,
 			ScanIntervalSec:     60,
+			ConfirmRounds:       2,
 			SelectionStrategy:   initialStrategy,
 			AlertTitle:          "محدودیت کاربر",
 			ExtraWhitelist:      append([]string{}, initialWhitelist...),
@@ -261,6 +262,9 @@ func (rs *RuntimeState) load() {
 	}
 	if loaded.ScanIntervalSec >= 5 {
 		rs.settings.ScanIntervalSec = loaded.ScanIntervalSec
+	}
+	if loaded.ConfirmRounds >= 1 && loaded.ConfirmRounds <= 5 {
+		rs.settings.ConfirmRounds = loaded.ConfirmRounds
 	}
 	if loaded.SelectionStrategy == "ban_newest" || loaded.SelectionStrategy == "ban_oldest" {
 		rs.settings.SelectionStrategy = loaded.SelectionStrategy
@@ -322,6 +326,10 @@ func (rs *RuntimeState) Get() models.DynamicSettings {
 	if scanSec < 5 {
 		scanSec = 60
 	}
+	confirmRounds := rs.settings.ConfirmRounds
+	if confirmRounds < 1 || confirmRounds > 5 {
+		confirmRounds = 2
+	}
 	alertTitle := strings.TrimSpace(rs.settings.AlertTitle)
 	if alertTitle == "" {
 		alertTitle = "محدودیت کاربر"
@@ -336,6 +344,7 @@ func (rs *RuntimeState) Get() models.DynamicSettings {
 	cp := models.DynamicSettings{
 		BanMinutes:          rs.settings.BanMinutes,
 		ScanIntervalSec:     scanSec,
+		ConfirmRounds:       confirmRounds,
 		SelectionStrategy:   rs.settings.SelectionStrategy,
 		AlertTitle:          alertTitle,
 		ExtraWhitelist:      append([]string{}, rs.settings.ExtraWhitelist...),
@@ -371,6 +380,19 @@ func (rs *RuntimeState) SetScanIntervalSec(sec int) error {
 		sec = 5
 	}
 	rs.settings.ScanIntervalSec = sec
+	return rs.saveLocked()
+}
+
+func (rs *RuntimeState) SetConfirmRounds(rounds int) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rounds < 1 {
+		rounds = 1
+	}
+	if rounds > 5 {
+		rounds = 5
+	}
+	rs.settings.ConfirmRounds = rounds
 	return rs.saveLocked()
 }
 

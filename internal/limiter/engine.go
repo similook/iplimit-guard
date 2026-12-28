@@ -3,8 +3,12 @@ package limiter
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"log"
 	"net"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -146,9 +150,18 @@ type verifyState struct {
 	SnapLast  map[string]int64
 }
 
+type strikeEntry struct {
+	Email        string `json:"email"`
+	IP           string `json:"ip"`
+	Count        int    `json:"count"`
+	LastStrikeAt int64  `json:"last_strike_at"`
+	ExpiresAt    int64  `json:"expires_at"`
+}
+
 // Engine tracks live per-client IP slots, verifies true concurrent activity across a short
 // confirmation window (eliminating false bans when a single user switches WiFi <-> 4G/5G),
-// selects excess IPs according to policy ("ban_newest" keeps original user; "ban_oldest" keeps newest),
+// optionally requires multi-round confirmation persisted in strikes.json (ConfirmRounds >= 2)
+// so transient mobile/ISP overlaps never cause false bans, selects excess IPs according to policy,
 // enforces timed bans (e.g. 10 minutes), and automatically resets after expiry.
 type Engine struct {
 	mu              sync.Mutex
@@ -157,6 +170,7 @@ type Engine struct {
 	targetGroup     string
 	activeWindowSec int64
 	slotHoldSec     int64
+	strikesFile     string
 
 	// email -> ip -> session
 	sessions map[string]map[string]*ipSession
@@ -164,6 +178,8 @@ type Engine struct {
 	activeBans map[string]banEntry
 	// email -> pending concurrency verification snapshot (anti WiFi<->4G false-positive guard)
 	pendingVerify map[string]*verifyState
+	// groupKey|ip -> multi-round suspect strike record (persisted to strikes.json)
+	strikes map[string]strikeEntry
 }
 
 func NewEngine(panelID, panelName, targetGroup string, activeWindowSec, slotHoldSec int) *Engine {
@@ -187,7 +203,17 @@ func NewEngine(panelID, panelName, targetGroup string, activeWindowSec, slotHold
 		sessions:        make(map[string]map[string]*ipSession),
 		activeBans:      make(map[string]banEntry),
 		pendingVerify:   make(map[string]*verifyState),
+		strikes:         make(map[string]strikeEntry),
 	}
+}
+
+// SetStrikesFile enables persistent storage of Round-1 suspect IPs (e.g. /etc/iplimit-guard/strikes.json)
+// so multi-round confirmation survives service restarts without false alerts.
+func (e *Engine) SetStrikesFile(path string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.strikesFile = strings.TrimSpace(path)
+	e.loadStrikesLocked()
 }
 
 // EvaluateParams passes current snapshot configuration into a single Engine scan tick.
@@ -197,6 +223,8 @@ type EvaluateParams struct {
 	Clients           map[string]models.ClientInfo
 	DefaultLimitIP    int
 	BanMinutes        int
+	ScanIntervalSec   int    // Current scan interval (seconds), used to space multi-round strikes
+	ConfirmRounds     int    // 1 = ban after 1st 15s confirmation; 2+ = must re-appear in N consecutive rounds
 	SelectionStrategy string // "ban_newest" (default) or "ban_oldest"
 	Allowlist         *Allowlist
 	ExemptClients     []models.ClientExemption // Temporary per-client/config grace periods
@@ -217,11 +245,38 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 	}
 	banSeconds := int64(banMinutes * 60)
 
-	// 1. Automatically expire finished bans ("ریست بعد از اتمام زمان مسدودی")
+	// 1. Automatically expire finished bans ("ریست بعد از اتمام زمان مسدودی") and old strikes
 	for ip, b := range e.activeBans {
 		if now >= b.ExpiresAt {
 			delete(e.activeBans, ip)
 		}
+	}
+	strikesDirty := false
+	for k, st := range e.strikes {
+		if now >= st.ExpiresAt {
+			delete(e.strikes, k)
+			strikesDirty = true
+		}
+	}
+	confirmRounds := p.ConfirmRounds
+	if confirmRounds < 1 {
+		confirmRounds = 1
+	}
+	scanSec := int64(p.ScanIntervalSec)
+	if scanSec < 30 {
+		scanSec = 60
+	}
+	minGapSec := scanSec / 2
+	if minGapSec < 20 {
+		minGapSec = 20
+	}
+	cleanGapSec := scanSec - 20
+	if cleanGapSec < minGapSec {
+		cleanGapSec = minGapSec
+	}
+	strikeTTL := scanSec*2 + 180
+	if strikeTTL < 900 {
+		strikeTTL = 900
 	}
 
 	// Build fast lookup set of active temporary client exemptions (email / uid / sub_id)
@@ -326,6 +381,13 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 		if b.exempt {
 			delete(e.sessions, email)
 			delete(e.pendingVerify, email)
+			prefix := email + "|"
+			for k := range e.strikes {
+				if strings.HasPrefix(k, prefix) {
+					delete(e.strikes, k)
+					strikesDirty = true
+				}
+			}
 			continue
 		}
 
@@ -401,6 +463,15 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 
 		if len(collapseCGNATSlots(candidates)) <= limit {
 			delete(e.pendingVerify, email)
+			// If user is cleanly within limit on the next full scan round, reset any prior Round-1 strike
+			// so only CONSECUTIVE violating rounds trigger a ban.
+			prefix := email + "|"
+			for k, st := range e.strikes {
+				if strings.HasPrefix(k, prefix) && now-st.LastStrikeAt >= cleanGapSec {
+					delete(e.strikes, k)
+					strikesDirty = true
+				}
+			}
 			continue
 		}
 
@@ -450,6 +521,13 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 		if len(provenSlots) <= limit {
 			if len(collapseCGNATSlots(collectActiveSessions(userSessions, now, e.slotHoldSec))) <= limit || now-pv.StartedAt >= 35 {
 				delete(e.pendingVerify, email)
+				prefix := email + "|"
+				for k, st := range e.strikes {
+					if strings.HasPrefix(k, prefix) && now-st.LastStrikeAt >= cleanGapSec {
+						delete(e.strikes, k)
+						strikesDirty = true
+					}
+				}
 			}
 			continue
 		}
@@ -494,16 +572,61 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 		bannedStrs := make([]string, 0, len(toBan))
 		for _, s := range toBan {
 			for _, ip := range s.IPs {
-				bannedStrs = append(bannedStrs, ip)
+				if confirmRounds <= 1 {
+					bannedStrs = append(bannedStrs, ip)
 					e.activeBans[ip] = banEntry{
 						BannedAt:  now,
 						ExpiresAt: now + banSeconds,
 						Email:     client.Email,
 						UID:       client.UID,
 					}
-				// Remove banned IP from active userSessions; once its 10m ban expires,
-				// if it reconnects with fresh traffic it will be added fresh and re-tested!
-				delete(userSessions, ip)
+					delete(userSessions, ip)
+					continue
+				}
+
+				// Multi-round confirmation (e.g. ConfirmRounds=2):
+				// Round 1 records the offending IP into strikes.json without banning or alerting.
+				// On the next scan round (>= minGapSec later, after 15s live check), if the EXACT
+				// same IP is still violating, it reaches ConfirmRounds and is banned immediately!
+				sKey := email + "|" + ip
+				prev, hasStrike := e.strikes[sKey]
+				if !hasStrike || now >= prev.ExpiresAt {
+					e.strikes[sKey] = strikeEntry{
+						Email:        client.Email,
+						IP:           ip,
+						Count:        1,
+						LastStrikeAt: now,
+						ExpiresAt:    now + strikeTTL,
+					}
+					strikesDirty = true
+					log.Printf("[STRIKE 1/%d] Panel=%s User=%q IP=%s saved (will ban if still violating on next round)",
+						confirmRounds, e.panelName, client.Email, ip)
+					continue
+				}
+				if now-prev.LastStrikeAt < minGapSec {
+					// Still inside the same scan cycle (e.g. another user triggered a 15s tick) — wait for next round
+					continue
+				}
+				prev.Count++
+				prev.LastStrikeAt = now
+				prev.ExpiresAt = now + strikeTTL
+				if prev.Count >= confirmRounds {
+					delete(e.strikes, sKey)
+					strikesDirty = true
+					bannedStrs = append(bannedStrs, ip)
+					e.activeBans[ip] = banEntry{
+						BannedAt:  now,
+						ExpiresAt: now + banSeconds,
+						Email:     client.Email,
+						UID:       client.UID,
+					}
+					delete(userSessions, ip)
+				} else {
+					e.strikes[sKey] = prev
+					strikesDirty = true
+					log.Printf("[STRIKE %d/%d] Panel=%s User=%q IP=%s updated (awaiting final confirmation round)",
+						prev.Count, confirmRounds, e.panelName, client.Email, ip)
+				}
 			}
 		}
 
@@ -543,6 +666,10 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 		}
 	}
 
+	if strikesDirty {
+		e.saveStrikesLocked(now)
+	}
+
 	return violations
 }
 
@@ -551,19 +678,71 @@ func (e *Engine) Evaluate(p EvaluateParams) []models.ViolationEvent {
 func (e *Engine) ClearBans(ips []string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	changed := false
 	for _, raw := range ips {
 		ip := normalizeIP(raw)
 		delete(e.activeBans, ip)
+		for k, st := range e.strikes {
+			if st.IP == ip {
+				delete(e.strikes, k)
+				changed = true
+			}
+		}
+	}
+	if changed {
+		e.saveStrikesLocked(time.Now().Unix())
 	}
 }
 
-// ClearAllBans clears all active ban suppression entries and resets session tracking.
+// ClearAllBans clears all active ban suppression entries and resets session & strike tracking.
 func (e *Engine) ClearAllBans() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.activeBans = make(map[string]banEntry)
 	e.sessions = make(map[string]map[string]*ipSession)
 	e.pendingVerify = make(map[string]*verifyState)
+	e.strikes = make(map[string]strikeEntry)
+	e.saveStrikesLocked(time.Now().Unix())
+}
+
+func (e *Engine) loadStrikesLocked() {
+	if e.strikesFile == "" {
+		return
+	}
+	data, err := os.ReadFile(e.strikesFile)
+	if err != nil {
+		return
+	}
+	var loaded map[string]strikeEntry
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		return
+	}
+	for k, st := range loaded {
+		if st.IP != "" && st.ExpiresAt > 0 {
+			e.strikes[k] = st
+		}
+	}
+}
+
+func (e *Engine) saveStrikesLocked(now int64) {
+	if e.strikesFile == "" {
+		return
+	}
+	clean := make(map[string]strikeEntry, len(e.strikes))
+	for k, st := range e.strikes {
+		if now < st.ExpiresAt {
+			clean[k] = st
+		}
+	}
+	data, err := json.MarshalIndent(clean, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(e.strikesFile), 0o750)
+	tmp := e.strikesFile + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err == nil {
+		_ = os.Rename(tmp, e.strikesFile)
+	}
 }
 
 // HasPendingVerifications reports whether any client is awaiting fast 15s concurrency confirmation.

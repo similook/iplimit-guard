@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -26,7 +27,7 @@ import (
 	"iplimit-guard/internal/web"
 )
 
-const version = "2.4.1"
+const version = "2.5.0"
 
 func main() {
 	log.SetFlags(log.LstdFlags)
@@ -383,6 +384,9 @@ func runDaemon(args []string) {
 			cfg.Panel.ActiveWindowSec,
 			cfg.Panel.SlotHoldSec,
 		)
+		if strings.TrimSpace(cfg.StateFile) != "" {
+			engine.SetStrikesFile(filepath.Join(filepath.Dir(cfg.StateFile), "strikes.json"))
+		}
 	}
 
 	// Shared command executor for local Enforcer / Engine
@@ -644,6 +648,8 @@ func runDaemon(args []string) {
 					Clients:           clients,
 					DefaultLimitIP:    defLimit,
 					BanMinutes:        banMins,
+					ScanIntervalSec:   nextInterval,
+					ConfirmRounds:     dyn.ConfirmRounds,
 					SelectionStrategy: dyn.SelectionStrategy,
 					Allowlist:         allow,
 					ExemptClients:     dyn.ClientExemptions,

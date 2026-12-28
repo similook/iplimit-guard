@@ -6,7 +6,7 @@
 
 **Lightweight, zero-disk-wear, kernel-level Multi-Panel IP Limiter, Bilingual Web Dashboard, and Telegram Bot for [3x-ui (Sanaei)](https://github.com/MHSanaei/3x-ui) — built for standalone outbound servers (`v2.x`), tunneled foreign clusters (`v3.x`), and hybrid Master + Node panels (`v3.10–v3.12+`).**
 
-[![Release](https://img.shields.io/badge/Version-v2.4.1-2ea44f)](https://github.com/similook/iplimit-guard/releases)
+[![Release](https://img.shields.io/badge/Version-v2.5.0-2ea44f)](https://github.com/similook/iplimit-guard/releases)
 [![Go](https://img.shields.io/badge/Go-1.26+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![Linux](https://img.shields.io/badge/Linux-amd64%20%7C%20arm64-FCC624?logo=linux&logoColor=black)](https://github.com/similook/iplimit-guard/releases)
 [![3x-ui](https://img.shields.io/badge/3x--ui-v2.8%20%7C%20v2.9%20%7C%20v3.10--v3.12+-blueviolet)](https://github.com/MHSanaei/3x-ui)
@@ -26,6 +26,7 @@ Built-in IP limiting in 3x-ui relies on **Fail2Ban** (Python) and host-local `ip
 
 - **Zero Disk Wear:** Reads live connected client IPs directly from Xray-core's in-memory gRPC `StatsService` (`GetUsersStats` on `v3.x`, `GetAllOnlineUsers` + `GetStatsOnlineIpList` on `v2.8` / `v2.9`) **and** merges live remote-node IPs from 3x-ui `v3.x` `node_client_ips` (read-only SQLite). Includes a 1-click **Unlock 3x-ui IP Limit UI (Zero CPU/Disk)** helper that unlocks 3x-ui's `Limit IP` field while keeping Fail2Ban's jail disabled and routing `access.log -> /dev/null`.
 - **Whole-Subscription (`sub_id`) Enforcement:** Aggregates all configs belonging to the same subscription across every inbound and remote node on a panel into **one unified user slot**, so 2 people using 2 different configs of the same subscription are caught together.
+- **Two-Round Persistent Strike Confirmation (`strikes.json`, Anti-Spam Default):** To eliminate noisy transient overlaps and Telegram bot spam, Round 1 (scan interval + 15s live check) saves the offending IP to `/etc/iplimit-guard/strikes.json` silently without banning or alerting. Only if that exact IP is **still violating on the next consecutive scan round (+15s live check)** is it banned and alerted — configurable between `1` (strict), `2` (balanced/default), or `3` (relaxed) rounds live from the Web Panel.
 - **Smart WiFi ↔ 4G Switch Guard (15s Live Concurrency Verification):** Before banning, IPLimit-Guard verifies over a fast 15-second confirmation tick that excess IPs are *genuinely pushing live traffic simultaneously*, eliminating false bans when a single user switches between WiFi and mobile data. Preserves true `FirstSeen` across scan intervals so both **Keep Original (`ban_newest`)** and **Keep Newest (`ban_oldest`)** strategies pick the exact right device.
 - **Automatic Carrier CGNAT `/24` Protection:** If a single user behind an Iranian mobile/ISP CGNAT pool opens `3+` simultaneous connections from IPs inside the exact same `/24` subnet, IPLimit-Guard automatically consolidates that `/24` burst into **1 logical user slot** — preventing false 50-IP bans while still catching a second user on any other network.
 - **O(1) Kernel Blocking (`ipset` + `iptables -t raw PREROUTING`):** Drops offending TCP & UDP packets before `conntrack` with zero CPU spike, and terminates existing sockets immediately via `ss -K` and `conntrack -D`.

@@ -107,9 +107,10 @@ type ClientExemption struct {
 // DynamicSettings holds settings changeable live from the Telegram Bot or Web Panel.
 type DynamicSettings struct {
 	BanMinutes          int                `json:"ban_minutes"`
-	ScanIntervalSec     int                `json:"scan_interval_sec"`  // Global test/scan interval in seconds (synced to all panels!)
-	SelectionStrategy   string             `json:"selection_strategy"` // "ban_newest" (default) or "ban_oldest"
-	AlertTitle          string             `json:"alert_title"`        // Custom Telegram Bot title (default: "محدودیت کاربر")
+	ScanIntervalSec     int                `json:"scan_interval_sec"`           // Global test/scan interval in seconds (synced to all panels!)
+	ConfirmRounds       int                `json:"confirm_rounds"`              // Consecutive scan rounds required before banning (default: 2)
+	SelectionStrategy   string             `json:"selection_strategy"`          // "ban_newest" (default) or "ban_oldest"
+	AlertTitle          string             `json:"alert_title"`                 // Custom Telegram Bot title (default: "محدودیت کاربر")
 	ExtraWhitelist      []string           `json:"extra_whitelist"`
 	ClientExemptions    []ClientExemption  `json:"client_exemptions,omitempty"` // Temporary per-client/config grace periods
 	PanelDefaultLimitIP map[string]int     `json:"panel_default_limit_ip"`      // Optional fallback limitIp per panel_id when client's limitIp == 0

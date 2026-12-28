@@ -294,6 +294,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"bot_configured":     botConfigured,
 		"ban_minutes":        dyn.BanMinutes,
 		"scan_interval_sec":  dyn.ScanIntervalSec,
+		"confirm_rounds":     dyn.ConfirmRounds,
 		"selection_strategy": dyn.SelectionStrategy,
 	})
 }
@@ -759,6 +760,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			"selection_strategy": dyn.SelectionStrategy,
 			"alert_title":        dyn.AlertTitle,
 			"scan_interval_sec":  scanSec,
+			"confirm_rounds":     dyn.ConfirmRounds,
 			"default_limit_ip":   s.cfg.Panel.DefaultLimitIP,
 			"bot_token":          s.cfg.Hub.BotToken,
 			"admin_chat_ids":     joinInt64(s.cfg.Hub.AdminChatIDs),
@@ -778,6 +780,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			SelectionStrategy string `json:"selection_strategy"`
 			AlertTitle        string `json:"alert_title"`
 			ScanIntervalSec   int    `json:"scan_interval_sec"`
+			ConfirmRounds     int    `json:"confirm_rounds"`
 			DefaultLimitIP    int    `json:"default_limit_ip"`
 			BotToken          string `json:"bot_token"`
 			AdminChatIDs      string `json:"admin_chat_ids"`
@@ -795,6 +798,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.ScanIntervalSec >= 5 && req.ScanIntervalSec <= 3600 {
 			_ = s.state.SetScanIntervalSec(req.ScanIntervalSec)
+		}
+		if req.ConfirmRounds >= 1 && req.ConfirmRounds <= 5 {
+			_ = s.state.SetConfirmRounds(req.ConfirmRounds)
 		}
 		if req.SelectionStrategy == "ban_newest" || req.SelectionStrategy == "ban_oldest" {
 			_ = s.state.SetStrategy(req.SelectionStrategy)
@@ -838,6 +844,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if saveErr != nil {
 			writeJSONStatus(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "failed to save config: " + saveErr.Error()})
 			return
+		}
+		if s.hubSrv != nil {
+			s.hubSrv.BroadcastSettingsUpdate()
 		}
 		if s.tgBot != nil {
 			if bErr := s.tgBot.UpdateCredentials(botTok, botAdmins, botProxy); bErr != nil {

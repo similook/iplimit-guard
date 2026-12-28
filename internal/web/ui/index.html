@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>IPLimit-Guard Panel</title>
-  <link rel="stylesheet" href="style.css?v=2.2.0" />
+  <link rel="stylesheet" href="style.css?v=2.5.0" />
 </head>
 <body>
   <!-- Toast notification -->
@@ -43,7 +43,7 @@
         <span class="brand-icon">🛡</span>
         <div>
           <div class="brand-title">IPLimit-Guard</div>
-          <div class="brand-sub">v2.2 Panel</div>
+          <div class="brand-sub">v2.5 Panel</div>
         </div>
       </div>
       <nav class="nav-list">
@@ -312,6 +312,15 @@
               </div>
 
               <div class="field">
+                <label data-i18n="confirm_rounds_label">سخت‌گیری تشخیص (تعداد نوبت تایید قبل از بن)</label>
+                <select id="set-confirm-rounds">
+                  <option value="2" data-i18n="rounds_2">🛡 متعادل / پیشنهادی (۲ نوبت متوالی — نوبت اول ذخیره، نوبت دوم بن)</option>
+                  <option value="3" data-i18n="rounds_3">🕊 ملایم (۳ نوبت متوالی قبل از بن)</option>
+                  <option value="1" data-i18n="rounds_1">⚡ سخت‌گیر (۱ نوبت + ۱۵ ثانیه — بن فوری)</option>
+                </select>
+              </div>
+
+              <div class="field">
                 <label data-i18n="default_limit">سقف پیش‌فرض آی‌پی (0 = از داخل خود سنایی)</label>
                 <input id="set-def-limit" type="number" min="0" max="100" value="0" />
               </div>
@@ -429,6 +438,6 @@
     </div>
   </div>
 
-  <script src="app.js?v=2.2.0"></script>
+  <script src="app.js?v=2.5.0"></script>
 </body>
 </html>

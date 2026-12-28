@@ -1,8 +1,11 @@
 package limiter
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"iplimit-guard/internal/models"
@@ -520,5 +523,187 @@ func TestFirstSeenPreservedAcross60sScanInterval(t *testing.T) {
 				t.Fatalf("[%s] expected kept=%s, got %+v", tc.strategy, tc.wantKept, evs)
 			}
 		})
+	}
+}
+
+func TestTwoRoundPersistentStrikeConfirmation(t *testing.T) {
+	strikesPath := filepath.Join(t.TempDir(), "strikes.json")
+	eng := NewEngine("v12", "v12", "kharej", 45, 55)
+	eng.SyncScanInterval(300)
+	eng.SetStrikesFile(strikesPath)
+	allow := NewAllowlist()
+	clients := map[string]models.ClientInfo{
+		"AliUser": {Email: "AliUser", UID: "u-ali", SubID: "sub-ali", LimitIP: 1, Enable: true},
+	}
+
+	t0 := int64(8000000)
+	// Round 1 (00:00): 2 live IPs -> enters 15s live check
+	_ = eng.Evaluate(EvaluateParams{
+		NowUnix:           t0,
+		Observed:          map[string]map[string]int64{"AliUser": {"5.120.1.1": t0, "91.98.2.2": t0}},
+		Clients:           clients,
+		BanMinutes:        10,
+		ScanIntervalSec:   300,
+		ConfirmRounds:     2,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	// Round 1 (+15s): both still live -> MUST save 91.98.2.2 to strikes.json, 0 bans!
+	evs1 := eng.Evaluate(EvaluateParams{
+		NowUnix:           t0 + 15,
+		Observed:          map[string]map[string]int64{"AliUser": {"5.120.1.1": t0 + 15, "91.98.2.2": t0 + 15}},
+		Clients:           clients,
+		BanMinutes:        10,
+		ScanIntervalSec:   300,
+		ConfirmRounds:     2,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	if len(evs1) != 0 {
+		t.Fatalf("Round 1 must save strike without banning, got %+v", evs1)
+	}
+	raw, err := os.ReadFile(strikesPath)
+	if err != nil || !strings.Contains(string(raw), "91.98.2.2") {
+		t.Fatalf("expected 91.98.2.2 saved in %s, err=%v content=%s", strikesPath, err, string(raw))
+	}
+
+	// Premature extra tick (+30s & +45s, e.g. triggered by another user) must NOT count as Round 2!
+	_ = eng.Evaluate(EvaluateParams{
+		NowUnix:           t0 + 30,
+		Observed:          map[string]map[string]int64{"AliUser": {"5.120.1.1": t0 + 30, "91.98.2.2": t0 + 30}},
+		Clients:           clients,
+		BanMinutes:        10,
+		ScanIntervalSec:   300,
+		ConfirmRounds:     2,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	evsEarly := eng.Evaluate(EvaluateParams{
+		NowUnix:           t0 + 45,
+		Observed:          map[string]map[string]int64{"AliUser": {"5.120.1.1": t0 + 45, "91.98.2.2": t0 + 45}},
+		Clients:           clients,
+		BanMinutes:        10,
+		ScanIntervalSec:   300,
+		ConfirmRounds:     2,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	if len(evsEarly) != 0 {
+		t.Fatalf("premature tick inside same 5m cycle must NOT ban, got %+v", evsEarly)
+	}
+
+	// Round 2 (05:15 -> +315s): still violating -> enters 15s live check
+	t2 := t0 + 315
+	_ = eng.Evaluate(EvaluateParams{
+		NowUnix:           t2,
+		Observed:          map[string]map[string]int64{"AliUser": {"5.120.1.1": t2, "91.98.2.2": t2}},
+		Clients:           clients,
+		BanMinutes:        10,
+		ScanIntervalSec:   300,
+		ConfirmRounds:     2,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	// Round 2 (+15s): both still live AND 91.98.2.2 is in strikes.json -> BAN NOW!
+	evs2 := eng.Evaluate(EvaluateParams{
+		NowUnix:           t2 + 15,
+		Observed:          map[string]map[string]int64{"AliUser": {"5.120.1.1": t2 + 15, "91.98.2.2": t2 + 15}},
+		Clients:           clients,
+		BanMinutes:        10,
+		ScanIntervalSec:   300,
+		ConfirmRounds:     2,
+		SelectionStrategy: "ban_newest",
+		Allowlist:         allow,
+	})
+	if len(evs2) != 1 || len(evs2[0].BannedIPs) != 1 || evs2[0].BannedIPs[0] != "91.98.2.2" {
+		t.Fatalf("Round 2 must ban 91.98.2.2, got %+v", evs2)
+	}
+	rawAfter, _ := os.ReadFile(strikesPath)
+	if strings.Contains(string(rawAfter), "91.98.2.2") {
+		t.Fatalf("expected 91.98.2.2 to be cleared from strikes.json after ban, got %s", string(rawAfter))
+	}
+}
+
+func TestTwoRoundStrikePersistsAcrossRestart(t *testing.T) {
+	strikesPath := filepath.Join(t.TempDir(), "strikes.json")
+	allow := NewAllowlist()
+	clients := map[string]models.ClientInfo{
+		"RestartUser": {Email: "RestartUser", UID: "u-rst", LimitIP: 1, Enable: true},
+	}
+
+	t0 := int64(8500000)
+	eng1 := NewEngine("v34", "v34", "v34", 45, 55)
+	eng1.SyncScanInterval(300)
+	eng1.SetStrikesFile(strikesPath)
+	_ = eng1.Evaluate(EvaluateParams{
+		NowUnix: t0, Observed: map[string]map[string]int64{"RestartUser": {"5.120.1.1": t0, "91.98.2.2": t0}},
+		Clients: clients, BanMinutes: 10, ScanIntervalSec: 300, ConfirmRounds: 2, SelectionStrategy: "ban_newest", Allowlist: allow,
+	})
+	evs1 := eng1.Evaluate(EvaluateParams{
+		NowUnix: t0 + 15, Observed: map[string]map[string]int64{"RestartUser": {"5.120.1.1": t0 + 15, "91.98.2.2": t0 + 15}},
+		Clients: clients, BanMinutes: 10, ScanIntervalSec: 300, ConfirmRounds: 2, SelectionStrategy: "ban_newest", Allowlist: allow,
+	})
+	if len(evs1) != 0 {
+		t.Fatalf("expected 0 bans on Round 1, got %+v", evs1)
+	}
+
+	// Simulate service restart: brand-new Engine reading the same strikes.json
+	eng2 := NewEngine("v34", "v34", "v34", 45, 55)
+	eng2.SyncScanInterval(300)
+	eng2.SetStrikesFile(strikesPath)
+	t2 := t0 + 315
+	_ = eng2.Evaluate(EvaluateParams{
+		NowUnix: t2, Observed: map[string]map[string]int64{"RestartUser": {"5.120.1.1": t2, "91.98.2.2": t2}},
+		Clients: clients, BanMinutes: 10, ScanIntervalSec: 300, ConfirmRounds: 2, SelectionStrategy: "ban_newest", Allowlist: allow,
+	})
+	evs2 := eng2.Evaluate(EvaluateParams{
+		NowUnix: t2 + 15, Observed: map[string]map[string]int64{"RestartUser": {"5.120.1.1": t2 + 15, "91.98.2.2": t2 + 15}},
+		Clients: clients, BanMinutes: 10, ScanIntervalSec: 300, ConfirmRounds: 2, SelectionStrategy: "ban_newest", Allowlist: allow,
+	})
+	if len(evs2) != 1 || len(evs2[0].BannedIPs) != 1 || evs2[0].BannedIPs[0] != "91.98.2.2" {
+		t.Fatalf("expected Round 2 after restart to ban 91.98.2.2, got %+v", evs2)
+	}
+}
+
+func TestTwoRoundCleanMiddleRoundResetsStrike(t *testing.T) {
+	strikesPath := filepath.Join(t.TempDir(), "strikes.json")
+	eng := NewEngine("v12", "v12", "kharej", 45, 55)
+	eng.SyncScanInterval(300)
+	eng.SetStrikesFile(strikesPath)
+	allow := NewAllowlist()
+	clients := map[string]models.ClientInfo{
+		"TransientUser": {Email: "TransientUser", UID: "u-tr", LimitIP: 1, Enable: true},
+	}
+
+	t0 := int64(9000000)
+	// Round 1 (00:00 + 15s): brief overlap saved as Strike 1
+	_ = eng.Evaluate(EvaluateParams{
+		NowUnix: t0, Observed: map[string]map[string]int64{"TransientUser": {"5.120.1.1": t0, "91.98.2.2": t0}},
+		Clients: clients, BanMinutes: 10, ScanIntervalSec: 300, ConfirmRounds: 2, SelectionStrategy: "ban_newest", Allowlist: allow,
+	})
+	_ = eng.Evaluate(EvaluateParams{
+		NowUnix: t0 + 15, Observed: map[string]map[string]int64{"TransientUser": {"5.120.1.1": t0 + 15, "91.98.2.2": t0 + 15}},
+		Clients: clients, BanMinutes: 10, ScanIntervalSec: 300, ConfirmRounds: 2, SelectionStrategy: "ban_newest", Allowlist: allow,
+	})
+
+	// Round 2 (05:15): user is CLEAN (only 1 IP) -> must clear the Round 1 strike!
+	tClean := t0 + 315
+	_ = eng.Evaluate(EvaluateParams{
+		NowUnix: tClean, Observed: map[string]map[string]int64{"TransientUser": {"5.120.1.1": tClean}},
+		Clients: clients, BanMinutes: 10, ScanIntervalSec: 300, ConfirmRounds: 2, SelectionStrategy: "ban_newest", Allowlist: allow,
+	})
+
+	// Round 3 (10:15 + 15s): another brief overlap -> must be treated as fresh Strike 1 (0 bans)!
+	t3 := t0 + 615
+	_ = eng.Evaluate(EvaluateParams{
+		NowUnix: t3, Observed: map[string]map[string]int64{"TransientUser": {"5.120.1.1": t3, "91.98.2.2": t3}},
+		Clients: clients, BanMinutes: 10, ScanIntervalSec: 300, ConfirmRounds: 2, SelectionStrategy: "ban_newest", Allowlist: allow,
+	})
+	evs3 := eng.Evaluate(EvaluateParams{
+		NowUnix: t3 + 15, Observed: map[string]map[string]int64{"TransientUser": {"5.120.1.1": t3 + 15, "91.98.2.2": t3 + 15}},
+		Clients: clients, BanMinutes: 10, ScanIntervalSec: 300, ConfirmRounds: 2, SelectionStrategy: "ban_newest", Allowlist: allow,
+	})
+	if len(evs3) != 0 {
+		t.Fatalf("clean middle round must reset strike so Round 3 is fresh Strike 1 (0 bans), got %+v", evs3)
 	}
 }
